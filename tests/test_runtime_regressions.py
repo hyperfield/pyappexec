@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Exercise the actual launcher and local artifacts without contacting package repositories."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import pathlib
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+
+from support import OS_PREFIX, SUFFIX, binary, environment, project, run, assert_ok
+
+Path = pathlib.Path
+
+
+class RuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = binary("pyappexec_cli")
+        cls.gui = binary("pyappexec", required=False)
+        cls.workspace = tempfile.TemporaryDirectory(prefix="pyappexec-runtime-")
+        cls.root = Path(cls.workspace.name)
+        cls.env = environment(cls.root)
+        cls.shared_venv = cls.root / "shared-venv"
+        subprocess.run([sys.executable, "-m", "venv", str(cls.shared_venv)],
+                       env=cls.env, check=True, timeout=90)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.workspace.cleanup()
+
+    def case(self, name, *, options=None, script='print("APP_RAN")\n',
+             requirements="", new_venv=False, config_name="pyappexec.ini"):
+        folder = self.root / name
+        values = {} if new_venv else {"virtual_env_dir": str(self.shared_venv)}
+        values.update(options or {})
+        ini = project(folder, options=values, requirements=requirements,
+                      script=script, config_name=config_name)
+        return folder, ini
+
+    def launch(self, folder, ini, *args, env=None, launcher=None, input_text=None):
+        return run([launcher or self.cli, "--config", ini, *args], cwd=folder,
+                   env=env or self.env, input_text=input_text)
+
+    def tool_archive(self, folder, name="fixture.zip", version=2, unsafe=False):
+        tool = binary(f"pyappexec_fixture_tool_v{version}")
+        executable = "fixture_tool" + SUFFIX
+        archive = folder / name
+        with zipfile.ZipFile(archive, "w") as output:
+            entry = zipfile.ZipInfo(f"tool/bin/{executable}")
+            entry.create_system = 3
+            entry.external_attr = 0o100755 << 16
+            output.writestr(entry, tool.read_bytes())
+            if unsafe:
+                output.writestr("../outside.txt", "unsafe")
+        return archive, executable, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    def req(self, archive, executable, digest="", extra=""):
+        return ("requirement_1 = FixtureTool\n"
+                f"requirement_1_url = {archive.as_uri()}\n"
+                f"requirement_1_sha256 = {digest}\n"
+                f"requirement_1_version_check_command = {executable} --version\n"
+                "requirement_1_version_regex = FixtureTool ([0-9.]+)\n"
+                "requirement_1_min_version = 2.0.0\n"
+                "requirement_1_append_to_path = true\n" + extra)
+
+    def test_help_bad_config_and_patch_version(self):
+        for executable in filter(None, [self.cli, self.gui]):
+            result = run([executable, "--help"], cwd=self.root, env=self.env)
+            assert_ok(result)
+            self.assertIn("--no-gui", result.stdout)
+            self.assertIn("--reset-venv", result.stdout)
+            failed = run([executable, "--no-gui", "--config"], cwd=self.root, env=self.env)
+            self.assertEqual(failed.returncode, 1, failed.stdout)
+        minimum = ".".join(map(str, sys.version_info[:3]))
+        folder, ini = self.case("patch-version", options={"python_min_ver": minimum}, new_venv=True)
+        assert_ok(self.launch(folder, ini))
+
+    def test_environment_arguments_bom_stdin_and_exit_code(self):
+        folder, ini = self.case("arguments", options={
+            "exec_env": 'FIRST=alpha; SECOND="beta;gamma"',
+            "exec_app_args": r'"" "C:\My Folder\settings.json" "A#B"',
+        }, script="import os,sys,json\n"
+                  "print(json.dumps([os.getenv('FIRST'),os.getenv('SECOND'),sys.argv[1:],input()]))\n"
+                  "sys.exit(7)\n")
+        ini.write_bytes(b"\xef\xbb\xbf" + ini.read_bytes())
+        result = self.launch(folder, ini, "--", "--version", "last arg", input_text="input text\n")
+        self.assertEqual(result.returncode, 7, result.stdout)
+        self.assertIn('["alpha", "beta;gamma", ["", "C:\\\\My Folder\\\\settings.json", "A#B", "--version", "last arg"], "input text"]',
+                      result.stdout)
+
+    def test_config_resolution_and_gui_reset(self):
+        folder, ini = self.case("relative-config", options={"GUI_CLI_HIDE_AFTER_SUCCESS": "true"})
+        for executable in filter(None, [self.cli, self.gui]):
+            result = run([executable, "--no-gui", "--config", ini.name], cwd=folder, env=self.env)
+            assert_ok(result)
+        pref = folder / "state" / ".pyappexec_gui_pref"
+        self.assertTrue(pref.is_file())
+        assert_ok(self.launch(folder, ini, "--reset-gui"))
+        self.assertFalse(pref.exists())
+
+    def test_unavailable_log_directory(self):
+        folder, ini = self.case("logging")
+        invalid = folder / "log-is-file"
+        invalid.write_text("fixture")
+        env = dict(self.env, XDG_STATE_HOME=str(invalid), LOCALAPPDATA=str(invalid))
+        if platform.system() == "Darwin":
+            env["HOME"] = str(invalid)
+        result = self.launch(folder, ini, env=env)
+        assert_ok(result)
+        self.assertIn("APP_RAN", result.stdout)
+
+    def test_repair_incomplete_venv_and_reset(self):
+        folder, ini = self.case("broken-venv", new_venv=True)
+        venv = folder / "state" / "venv"
+        venv.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /missing\n")
+        development = folder / ".venv"
+        development.mkdir()
+        (development / "keep").write_text("unrelated")
+        result = self.launch(folder, ini)
+        assert_ok(result)
+        self.assertTrue((venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")).exists())
+        assert_ok(self.launch(folder, ini, "--reset-venv"))
+        self.assertFalse(venv.exists())
+        self.assertTrue((development / "keep").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux package-manager simulation")
+    def test_missing_python_is_installed_and_cache_is_refreshed(self):
+        folder, ini = self.case("missing-python", new_venv=True)
+        tools = folder / "tools"
+        tools.mkdir()
+        actual = Path(sys.executable).resolve()
+        minimum = ".".join(map(str, sys.version_info[:3]))
+        ini.write_text(ini.read_text().replace("python_min_ver = 3.8", f"python_min_ver = {minimum}"))
+        for name, content in {
+            "apt-cache": f"printf 'Candidate: {minimum}\\n'\n",
+            "apt-get": f"if [ \"$1\" = install ]; then /bin/ln -s '{actual}' '{tools / 'python3'}'; fi\n",
+            "sudo": 'exec "$@"\n'
+        }.items():
+            path = tools / name
+            path.write_text("#!/bin/sh\n" + content)
+            path.chmod(0o755)
+        env = dict(self.env, PATH=str(tools))
+        env.pop("PYAPPEXEC_PYTHON")
+        assert_ok(self.launch(folder, ini, env=env))
+        self.assertTrue((tools / "python3").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX interpreter shim")
+    def test_compatible_alternative_and_space_in_interpreter_path(self):
+        folder, ini = self.case("python-selection", new_venv=True)
+        paths = folder / "Python Interpreters"
+        paths.mkdir()
+        old = paths / "python3"
+        old.write_text('#!/bin/sh\nprintf "3.7.0\\n%s\\n" "$0"\n')
+        old.chmod(0o755)
+        (paths / "python").symlink_to(Path(sys.executable).resolve())
+        env = dict(self.env, PATH=str(paths))
+        env.pop("PYAPPEXEC_PYTHON")
+        assert_ok(self.launch(folder, ini, env=env))
+
+    def test_nested_requirements_changes(self):
+        folder, ini = self.case("nested-requirements", new_venv=True,
+                                options={"requirements_file": "requirements.txt"})
+        (folder / "requirements.txt").write_text("-r nested.txt\n")
+        (folder / "nested.txt").write_text("# empty\n")
+        assert_ok(self.launch(folder, ini))
+        (folder / "nested.txt").write_text("pyappexec-regression-unavailable-fixture==0.0.0\n")
+        failed = self.launch(folder, ini)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertNotIn("requirements file unchanged", failed.stdout)
+
+    def test_concurrent_first_launches(self):
+        folder, ini = self.case("concurrent", new_venv=True)
+        processes = [subprocess.Popen([str(self.cli), "--config", str(ini)],
+                                      cwd=folder, env=self.env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True) for _ in range(2)]
+        try:
+            output = [process.communicate(timeout=90)[0] for process in processes]
+            for process, text in zip(processes, output):
+                self.assertEqual(process.returncode, 0, text)
+                self.assertIn("APP_RAN", text)
+            self.assertEqual(sum(text.count("Creating virtual environment") for text in output), 1)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+
+    def test_archive_verification_path_priority_and_offline_cache(self):
+        folder = self.root / "tool-install"
+        folder.mkdir()
+        archive, executable, digest = self.tool_archive(folder)
+        inherited = folder / "old-bin"
+        inherited.mkdir()
+        shutil.copy2(binary("pyappexec_fixture_tool_v1"), inherited / executable)
+        ini = project(folder, options={"virtual_env_dir": str(self.shared_venv)},
+                      requirements=self.req(archive, executable, digest),
+                      script=f"import subprocess; print(subprocess.check_output([{executable!r}], text=True))\n")
+        env = dict(self.env, PATH=str(inherited) + os.pathsep + self.env.get("PATH", ""))
+        result = self.launch(folder, ini, env=env)
+        assert_ok(result)
+        self.assertIn("FixtureTool 2.0.0", result.stdout)
+        # Remove the installed tree so a cached archive must provision it again.
+        data = folder / "state" / "distrib"
+        shutil.rmtree(data / archive.stem)
+        archive.unlink()
+        result = self.launch(folder, ini, env=env)
+        assert_ok(result)
+        self.assertIn("FixtureTool 2.0.0", result.stdout)
+
+    def test_checksum_and_archive_traversal(self):
+        for case, unsafe in (("bad-checksum", False), ("unsafe-archive", True)):
+            folder = self.root / case
+            folder.mkdir()
+            archive, executable, digest = self.tool_archive(folder, unsafe=unsafe)
+            if not unsafe:
+                digest = "0" * 64
+            ini = project(folder, options={"virtual_env_dir": str(self.shared_venv)},
+                          requirements=self.req(archive, executable, digest))
+            result = self.launch(folder, ini)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("APP_RAN", result.stdout)
+            self.assertFalse(list(folder.rglob("outside.txt")))
+
+    def test_missing_required_tool_fails(self):
+        folder, ini = self.case("missing-tool", requirements=
+            "requirement_1 = RequiredTool\n"
+            "requirement_1_version_check_command = unreal_pyappexec_fixture --version\n")
+        result = self.launch(folder, ini)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("APP_RAN", result.stdout)
+
+    def test_gui_uses_requested_configuration_and_captures_log(self):
+        if self.gui is None:
+            self.skipTest("Headless build")
+        # This UI regression is executed on Linux using Qt's offscreen plugin.
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Requires the Linux offscreen test environment")
+        default, _ = self.case("gui-default", script=
+            "from pathlib import Path; Path('default-ran').write_text('yes')\n")
+        requested, ini = self.case("gui-requested", options={
+            "GUI": "true", "log_console": "false", "log_level": "off",
+        }, script="from pathlib import Path\nimport sys\n"
+                  "Path('requested-ran').write_text(repr(sys.argv[1:]))\n"
+                  "print('REQUESTED_APP_RAN')\n", config_name="custom.ini")
+        launcher = default / "launcher"
+        shutil.copy2(self.gui, launcher)
+        env = dict(self.env, QT_QPA_PLATFORM="offscreen")
+        runtime = self.root / "qt-runtime"
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        env["XDG_RUNTIME_DIR"] = str(runtime)
+        with (requested / "launcher-output.txt").open("w") as output:
+            process = subprocess.Popen([str(launcher), "--config", str(ini), "--", "--version"],
+                                       cwd=requested, env=env, stdout=output, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            try:
+                deadline = time.monotonic() + 15
+                log = requested / ".pyappexec_gui.log"
+                while time.monotonic() < deadline and process.poll() is None:
+                    if log.exists() and "REQUESTED_APP_RAN" in log.read_text(errors="replace"):
+                        break
+                    time.sleep(0.1)
+                self.assertFalse((default / "default-ran").exists())
+                self.assertEqual((requested / "requested-ran").read_text(), "['--version']")
+                self.assertIn("REQUESTED_APP_RAN", log.read_text())
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

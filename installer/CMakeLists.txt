@@ -44,3 +44,11 @@ target_link_libraries(pyappexec_installer
     PRIVATE
         pyappexec_installer_core
 )
+
+if(BUILD_TESTING AND BUILD_LAUNCHER AND BUILD_GUI_LAUNCHER)
+    add_executable(pyappexec_installer_test_driver
+        ${CMAKE_SOURCE_DIR}/tests/installer_driver.cpp
+        ${CMAKE_SOURCE_DIR}/resources/qt_resources.qrc)
+    target_link_libraries(pyappexec_installer_test_driver PRIVATE pyappexec_installer_core)
+    set_common_runtime_output(pyappexec_installer_test_driver)
+endif()

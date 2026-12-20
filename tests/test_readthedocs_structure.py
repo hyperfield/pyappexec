@@ -34,6 +34,9 @@ def main() -> int:
         if not path.exists():
             errors += 1
             print(f"[FAIL] Missing documentation file: {path}")
+        elif path.suffix == ".rst" and "Placeholder" in path.read_text(encoding="utf-8"):
+            errors += 1
+            print(f"[FAIL] Documentation placeholder remains in {path}")
 
     conf = DOCS_DIR / "conf.py"
     if conf.exists():

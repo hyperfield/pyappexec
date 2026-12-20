@@ -46,6 +46,7 @@ update_app_version.py
 .codacy
 distrib/
 build/
+__pycache__/
 test/
 test2/
 

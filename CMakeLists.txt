@@ -29,6 +29,8 @@ set(PYAPPEXEC_FILE_VERSION "${PYAPPEXEC_VERSION_MAJOR},${PYAPPEXEC_VERSION_MINOR
 set(PYAPPEXEC_VERSION_STRING "${PYAPPEXEC_APP_VERSION}")
 
 project(pyappexec VERSION ${PYAPPEXEC_APP_VERSION} LANGUAGES C CXX)
+option(BUILD_TESTING "Build and register PyAppExec regression tests" OFF)
+include(CTest)
 
 option(BUILD_LAUNCHER "Build the PyAppExec launcher" ON)
 option(BUILD_GUI_LAUNCHER "Build the Qt GUI launcher alongside the CLI" ON)
@@ -287,4 +289,27 @@ endif()
 
 if(BUILD_INSTALLER)
     add_subdirectory(installer)
+endif()
+
+if(BUILD_TESTING AND BUILD_LAUNCHER)
+    find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+    foreach(version IN ITEMS 1 2)
+        add_executable(pyappexec_fixture_tool_v${version} tests/fixture_tool.cpp)
+        target_compile_definitions(pyappexec_fixture_tool_v${version} PRIVATE
+            FIXTURE_VERSION="${version}.0.0")
+        set_target_properties(pyappexec_fixture_tool_v${version} PROPERTIES AUTOMOC OFF AUTORCC OFF)
+        set_common_runtime_output(pyappexec_fixture_tool_v${version})
+    endforeach()
+    add_test(NAME launcher_regressions
+        COMMAND ${CMAKE_COMMAND} -E env
+            PYAPPEXEC_BUILD_DIR=$<TARGET_FILE_DIR:pyappexec_cli>
+            ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_runtime_regressions.py)
+    set_tests_properties(launcher_regressions PROPERTIES TIMEOUT 240)
+    if(TARGET pyappexec_installer_test_driver AND TARGET pyappexec)
+        add_test(NAME installer_regressions
+            COMMAND ${CMAKE_COMMAND} -E env
+                PYAPPEXEC_BUILD_DIR=$<TARGET_FILE_DIR:pyappexec_cli>
+                ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_installer_regressions.py)
+        set_tests_properties(installer_regressions PROPERTIES TIMEOUT 240)
+    endif()
 endif()

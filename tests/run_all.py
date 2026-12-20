@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Runs all repository smoke tests."""
+"""Run structure checks and native regression tests against a selected build."""
 
 from __future__ import annotations
 
+import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -10,32 +12,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-TEST_SCRIPTS = [
-    "tests/test_config_structure.py",
-    "tests/test_readthedocs_structure.py",
-    "tests/test_build_config.py",
-    "tests/test_logger_paths.py",
-    "tests/test_config_loader_logic.py",
-    "tests/test_env_and_requirements.py",
-    "tests/test_gui_preference_state.py",
-    "tests/test_launcher_help.py",
-    "tests/test_provisioning_flow.py",
-    "tests/test_ffmpeg_extraction_copy.py",
-]
-
-
-def run_script(path: Path) -> int:
-    print(f"\n=== Running {path} ===")
-    result = subprocess.run([sys.executable, str(path)], cwd=ROOT)
-    return result.returncode
-
-
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, help="Directory containing the freshly built executables")
+    options = parser.parse_args()
+    environment = os.environ.copy()
+    if options.build_dir:
+        environment["PYAPPEXEC_BUILD_DIR"] = str(options.build_dir.resolve())
+
+    scripts = [
+        "test_config_structure.py",
+        "test_readthedocs_structure.py",
+        "test_build_config.py",
+        "test_runtime_regressions.py",
+        "test_installer_regressions.py",
+    ]
     failures = 0
-    for script in TEST_SCRIPTS:
-        exit_code = run_script(ROOT / script)
-        if exit_code != 0:
-            failures += 1
+    for script in scripts:
+        print(f"\n=== Running {script} ===", flush=True)
+        result = subprocess.run([sys.executable, str(ROOT / "tests" / script)],
+                                cwd=ROOT, env=environment)
+        failures += result.returncode != 0
     if failures:
         print(f"\n{failures} test group(s) failed.")
         return 1

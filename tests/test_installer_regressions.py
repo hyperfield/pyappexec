@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Validate safe installer, reset and uninstall operations in disposable projects."""
+
+import os
+import hashlib
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from support import OS_PREFIX, SUFFIX, binary, environment, project, run, assert_ok
+
+
+class InstallerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = binary("pyappexec_installer_test_driver")
+        cls.cli = binary("pyappexec_cli")
+        cls.launcher = binary("pyappexec", required=False)
+        if cls.launcher is None:
+            raise unittest.SkipTest("GUI installer build is required")
+
+    def setUp(self):
+        self.workspace = tempfile.TemporaryDirectory(prefix="pyappexec-installer-")
+        self.root = Path(self.workspace.name)
+        self.env = environment(self.root)
+
+    def tearDown(self):
+        self.workspace.cleanup()
+
+    def install(self, folder, name="launcher", driver=None):
+        return run([driver or self.driver, "install", folder, name], cwd=folder, env=self.env)
+
+    def test_installer_preserves_existing_files(self):
+        folder = self.root / "project"
+        folder.mkdir()
+        entry = folder / "main.py"
+        entry.write_text("print('keep this source')\n")
+        original = entry.read_bytes()
+        name = "main.py" + SUFFIX
+        collision = folder / name
+        if collision != entry:
+            collision.write_bytes(original)
+        result = self.install(folder, "main.py")
+        # On macOS the launcher is a separate .app bundle; on other platforms
+        # the existing executable filename is a collision.
+        if OS_PREFIX != "MacOS":
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(collision.read_bytes(), original)
+            self.assertFalse((folder / "pyappexec.ini").exists())
+        self.assertEqual(entry.read_bytes(), original)
+
+        outside = self.root / ("outside" + SUFFIX)
+        outside.write_text("unrelated")
+        result = self.install(folder, "../outside")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(outside.read_text(), "unrelated")
+
+    @unittest.skipIf(os.name == "nt" or OS_PREFIX == "MacOS", "Isolated native installer executable test")
+    def test_failed_install_preserves_ini(self):
+        folder = self.root / "project"
+        ini = project(folder)
+        previous = ini.read_bytes()
+        isolated = self.root / "isolated"
+        isolated.mkdir()
+        driver = isolated / self.driver.name
+        shutil.copy2(self.driver, driver)
+        result = self.install(folder, driver=driver)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(ini.read_bytes(), previous)
+
+    @unittest.skipIf(os.name == "nt" or OS_PREFIX == "MacOS", "Isolated native installer executable test")
+    def test_interrupted_install_is_rolled_back(self):
+        folder = self.root / "interrupted-project"
+        ini = project(folder)
+        previous = ini.read_bytes()
+        stage = folder / ".pyappexec-stage-interrupted"
+        backups = stage / ".backups"
+        backups.mkdir(parents=True)
+        ini.rename(backups / "0")
+        replacement = b"replacement config from interrupted update"
+        ini.write_bytes(replacement)
+        (stage / ".transaction.json").write_text(json.dumps({
+            "root": str(folder.resolve()), "committed": False,
+            "changes": [{"path": "pyappexec.ini", "original": True, "install": True,
+                         "digest": hashlib.sha256(replacement).hexdigest()}],
+        }))
+        isolated = self.root / "isolated"
+        isolated.mkdir()
+        driver = isolated / self.driver.name
+        shutil.copy2(self.driver, driver)
+        # Recovery happens under the installer lock, before the next install
+        # checks that the launcher source exists.
+        result = self.install(folder, driver=driver)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(ini.read_bytes(), previous)
+        self.assertFalse(stage.exists())
+
+    @unittest.skipIf(OS_PREFIX == "MacOS", "macOS bundle deployment is tested on its native packaging runner")
+    def test_dependency_free_project_and_safe_reset(self):
+        folder = self.root / "project"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('APP_RAN')\n")
+        assert_ok(self.install(folder))
+        ini = folder / "pyappexec.ini"
+        self.assertIn("requirements_file = \n", ini.read_text())
+        launcher = folder / ("launcher" + SUFFIX)
+        assert_ok(run([launcher, "--no-gui"], cwd=folder, env=self.env))
+        state = (Path(self.env["LOCALAPPDATA"]) / "PyAppExec" if os.name == "nt"
+                 else Path(self.env["XDG_DATA_HOME"]) / "pyappexec") / "REVIEW0001"
+        self.assertTrue((state / "venv").exists())
+        dev = folder / ".venv"
+        dev.mkdir()
+        (dev / "keep").write_text("unrelated")
+        command = [launcher, "--no-gui", "--reset-venv"] if os.name == "nt" else [folder / "reset_pyappexec.sh"]
+        assert_ok(run(command, cwd=folder, env=self.env))
+        self.assertFalse((state / "venv").exists())
+        self.assertTrue((dev / "keep").exists())
+        assert_ok(self.install(folder))
+        assert_ok(run([self.driver, "uninstall", folder, "launcher"], cwd=folder, env=self.env))
+        self.assertFalse(launcher.exists())
+        self.assertFalse(ini.exists())
+        self.assertTrue((folder / "main.py").exists())
+        self.assertTrue((dev / "keep").exists())
+
+    def test_uninstall_uses_custom_root_and_preserves_unrelated_data(self):
+        folder = self.root / "project"
+        ini = project(folder, options={"config_root": "custom-root"})
+        custom = folder / "custom-root"
+        venv = custom / "venv"
+        venv.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /fixture\n")
+        (custom / "keep").write_text("not managed")
+        if os.name == "nt":
+            default = Path(self.env["LOCALAPPDATA"]) / "PyAppExec" / "REVIEW0001"
+        elif OS_PREFIX == "MacOS":
+            default = Path(self.env["HOME"]) / "Library/Application Support/PyAppExec/REVIEW0001"
+        else:
+            default = Path(self.env["XDG_DATA_HOME"]) / "pyappexec" / "REVIEW0001"
+        default.mkdir(parents=True)
+        (default / "keep").write_text("separate app state")
+        result = run([self.driver, "uninstall", folder, "launcher"], cwd=folder, env=self.env)
+        assert_ok(result)
+        self.assertFalse(ini.exists())
+        self.assertFalse(venv.exists())
+        self.assertTrue((custom / "keep").exists())
+        self.assertTrue((default / "keep").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
