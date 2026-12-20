@@ -31,10 +31,8 @@ QString sanitizeAppId(const QString& candidate)
 
 QString IniTemplate::generate(const SettingsModel& settings, const InspectionResult& inspection) const
 {
-    const QString requirements = QStringLiteral("requirements.txt");
-    const QString execPath = inspection.suggestedExecPath.isEmpty()
-        ? QStringLiteral("__main__.py")
-        : inspection.suggestedExecPath;
+    const QString requirements = inspection.suggestedRequirementsPath;
+    const QString execPath = inspection.suggestedExecPath;
     const QString appId = sanitizeAppId(settings.appId.trimmed());
     const QString appName = settings.appName.trimmed().isEmpty()
         ? QFileInfo(settings.projectPath).fileName()
@@ -43,7 +41,7 @@ QString IniTemplate::generate(const SettingsModel& settings, const InspectionRes
     auto platformBlock = [&](const QString& os) {
         return QStringLiteral(
             "[%1:main]\n"
-            "python_download_url = https://www.python.org/ftp/python/3.13.1/Python-3.13.1.tgz\n"
+            "python_download_url = https://www.python.org/downloads/\n"
             "python_min_ver = 3.10\n"
             "app_id = %2\n"
             "app_name = %3\n"
@@ -52,22 +50,20 @@ QString IniTemplate::generate(const SettingsModel& settings, const InspectionRes
             "exec_app_path = %4\n"
             "requirements_file = %5\n"
             "virtual_env_dir = \n"
-            "GUI = true\n"
+            "GUI = %7\n"
             "GUI_CLI_HIDE_AFTER_SUCCESS = %6\n"
             "log_console = true\n"
             "log_level = info\n\n")
-            .arg(os)
-            .arg(appId)
-            .arg(appName)
-            .arg(execPath)
-            .arg(requirements)
-            .arg(settings.hideGuiAfterSuccess ? QStringLiteral("true") : QStringLiteral("false"));
+            .arg(os, appId, appName, execPath, requirements,
+                 settings.hideGuiAfterSuccess ? QStringLiteral("true") : QStringLiteral("false"),
+                 settings.copyCliOnly ? QStringLiteral("false") : QStringLiteral("true"));
     };
 
     const QString requirementStub = QStringLiteral(
         "requirement_1 = \n"
         "requirement_1_url = \n"
         "requirement_1_file_name = \n"
+        "requirement_1_sha256 = \n"
         "requirement_1_cmd_params = \n"
         "requirement_1_version_check_command = \n"
         "requirement_1_version_regex = \n"

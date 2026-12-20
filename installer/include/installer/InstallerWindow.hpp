@@ -36,10 +36,13 @@ private:
 
     ProjectInspector inspector_;
     InspectionResult lastInspection_;
+    QString inspectedProject_;
 
     QLineEdit* projectPathEdit_{nullptr};
     QLineEdit* appNameEdit_{nullptr};
     QLineEdit* executableNameEdit_{nullptr};
+    QLineEdit* entryPointEdit_{nullptr};
+    QLineEdit* requirementsEdit_{nullptr};
     QLineEdit* appIdEdit_{nullptr};
     QLineEdit* iconPathEdit_{nullptr};
     QCheckBox* hideGuiCheck_{nullptr};

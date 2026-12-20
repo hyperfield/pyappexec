@@ -18,6 +18,7 @@ struct SettingsModel
 
     QString executableFileName() const;
     QString launcherArtifactName() const;
+    bool hasSafeExecutableName() const;
 #ifdef Q_OS_MAC
     QString bundleName() const;
 #endif

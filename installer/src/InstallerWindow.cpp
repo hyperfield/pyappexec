@@ -4,6 +4,8 @@
 #include "installer/BinaryPackager.hpp"
 #include "installer/IniTemplate.hpp"
 #include "installer/UiWidgets.hpp"
+#include "AppPaths.hpp"
+#include "SpecConfig.hpp"
 
 #include <QCheckBox>
 #include <QDesktopServices>
@@ -16,7 +18,8 @@
 #include <QMenuBar>
 #include <QRandomGenerator>
 #include <QRegularExpression>
-#include <QSettings>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPushButton>
 #include <QPixmap>
 #include <QTextEdit>
@@ -73,6 +76,8 @@ InstallerWindow::InstallerWindow(QWidget* parent) : QMainWindow(parent)
     projectPathEdit_ = projectRow.lineEdit;
     layout->addWidget(projectRow.container);
     connect(projectRow.browseButton, &QPushButton::clicked, this, &InstallerWindow::browseForProject);
+    connect(projectPathEdit_, &QLineEdit::editingFinished, this, &InstallerWindow::refreshInspection);
+    connect(projectPathEdit_, &QLineEdit::textChanged, this, &InstallerWindow::updateActionButtons);
 
     BrowseRow appNameRow = createBrowseRow(tr("App name:"), central);
     appNameEdit_ = appNameRow.lineEdit;
@@ -83,6 +88,16 @@ InstallerWindow::InstallerWindow(QWidget* parent) : QMainWindow(parent)
     executableNameEdit_ = exeRow.lineEdit;
     exeRow.browseButton->hide();
     layout->addWidget(exeRow.container);
+
+    BrowseRow entryRow = createBrowseRow(tr("Entry script (relative to project):"), central);
+    entryPointEdit_ = entryRow.lineEdit;
+    entryRow.browseButton->hide();
+    layout->addWidget(entryRow.container);
+
+    BrowseRow requirementsRow = createBrowseRow(tr("Requirements file (optional):"), central);
+    requirementsEdit_ = requirementsRow.lineEdit;
+    requirementsRow.browseButton->hide();
+    layout->addWidget(requirementsRow.container);
 
     BrowseRow appIdRow = createBrowseRow(tr("App ID (6-20 letters/numbers):"), central);
     appIdEdit_ = appIdRow.lineEdit;
@@ -163,11 +178,23 @@ void InstallerWindow::browseForIcon()
 
 void InstallerWindow::refreshInspection()
 {
-    lastInspection_ = inspector_.inspect(projectPathEdit_->text());
+    const QString project = QFileInfo(projectPathEdit_->text().trimmed()).canonicalFilePath();
+    if (project == inspectedProject_) {
+        updateActionButtons();
+        return;
+    }
+    inspectedProject_ = project;
+    lastInspection_ = inspector_.inspect(project);
+    appNameEdit_->clear();
+    executableNameEdit_->clear();
+    entryPointEdit_->setText(lastInspection_.suggestedExecPath);
+    requirementsEdit_->setText(lastInspection_.suggestedRequirementsPath);
+    appIdEdit_->setText(generateAppId());
+    hideGuiCheck_->setChecked(false);
     if (!lastInspection_.suggestedAppName.isEmpty()) {
         appNameEdit_->setText(lastInspection_.suggestedAppName);
     }
-    if (!lastInspection_.suggestedExecPath.isEmpty()) {
+    if (!lastInspection_.suggestedAppName.isEmpty()) {
         executableNameEdit_->setText(lastInspection_.suggestedAppName.isEmpty()
             ? QStringLiteral("pyappexec")
             : lastInspection_.suggestedAppName.toLower());
@@ -188,28 +215,23 @@ void InstallerWindow::refreshInspection()
 
     // If an existing INI is present, prefer its metadata for app name/id and GUI preference
     if (QFileInfo::exists(iniPath)) {
-        QSettings ini(iniPath, QSettings::IniFormat);
-        QString section =
-#if defined(Q_OS_MAC)
-            QStringLiteral("MacOS:main");
-#elif defined(Q_OS_WIN)
-            QStringLiteral("Windows:main");
-#else
-            QStringLiteral("Linux:main");
-#endif
-        if (ini.childGroups().contains(section)) {
-            ini.beginGroup(section);
-            const QString iniAppName = ini.value(QStringLiteral("app_name")).toString().trimmed();
+        try {
+            const SpecConfig ini(AppPaths::fromUtf8(iniPath.toStdString()));
+            const auto section = AppPaths::osPrefix() + ":main";
+            auto value = [&](const std::string& key) {
+                return QString::fromStdString(ini.get_value(section, key)).trimmed();
+            };
+            const QString iniAppName = value("app_name");
             if (!iniAppName.isEmpty()) {
                 appNameEdit_->setText(iniAppName);
             }
-            const QString iniAppId = ini.value(QStringLiteral("app_id")).toString().trimmed();
+            const QString iniAppId = value("app_id");
             if (!iniAppId.isEmpty()) {
                 appIdEdit_->setText(iniAppId);
             }
-            QString guiHide = ini.value(QStringLiteral("GUI_CLI_HIDE_AFTER_SUCCESS")).toString();
+            QString guiHide = value("GUI_CLI_HIDE_AFTER_SUCCESS");
             if (guiHide.isEmpty()) {
-                guiHide = ini.value(QStringLiteral("GUI_HIDE_AFTER_SUCCESS")).toString(); // backward compatibility
+                guiHide = value("GUI_HIDE_AFTER_SUCCESS");
             }
             if (!guiHide.isEmpty()) {
                 const QString lowered = guiHide.trimmed().toLower();
@@ -219,7 +241,25 @@ void InstallerWindow::refreshInspection()
                                    lowered == QStringLiteral("on"));
                 hideGuiCheck_->setChecked(hide);
             }
-            ini.endGroup();
+            const auto state = AppPaths::stateFromConfig(ini);
+            const QDir projectDir(project);
+            const auto entry = AppPaths::resolve(ini.get_value(section, "exec_app_path"), state.appDir);
+            const auto requirements = AppPaths::resolve(ini.get_value(section, "requirements_file"), state.appDir);
+            if (!entry.empty()) {
+                entryPointEdit_->setText(projectDir.relativeFilePath(QString::fromStdString(AppPaths::toUtf8(entry))));
+            }
+            requirementsEdit_->setText(requirements.empty() ? QString{} :
+                projectDir.relativeFilePath(QString::fromStdString(AppPaths::toUtf8(requirements))));
+        } catch (const std::exception& error) {
+            logMessage(QString::fromUtf8(error.what()));
+        }
+    }
+
+    QFile manifest(QDir(project).filePath(QStringLiteral(".pyappexec-install.json")));
+    if (manifest.open(QIODevice::ReadOnly)) {
+        const auto value = QJsonDocument::fromJson(manifest.readAll()).object().value("launcher").toString();
+        if (!value.isEmpty()) {
+            executableNameEdit_->setText(value);
         }
     }
 
@@ -247,9 +287,14 @@ SettingsModel InstallerWindow::gatherSettings() const
 
 void InstallerWindow::handleInstall()
 {
+    refreshInspection();
     SettingsModel settings = gatherSettings();
-    if (settings.projectPath.isEmpty()) {
+    if (!QFileInfo(settings.projectPath).isDir()) {
         QMessageBox::warning(this, tr("Missing information"), tr("Select a Python project directory."));
+        return;
+    }
+    if (!settings.hasSafeExecutableName()) {
+        QMessageBox::warning(this, tr("Invalid launcher name"), tr("Choose a filename without path separators or reserved names."));
         return;
     }
 
@@ -276,6 +321,19 @@ void InstallerWindow::handleInstall()
 #endif
 
     InspectionResult inspection = inspector_.inspect(settings.projectPath);
+    inspection.suggestedExecPath = entryPointEdit_->text().trimmed();
+    inspection.suggestedRequirementsPath = requirementsEdit_->text().trimmed();
+    const QDir project(settings.projectPath);
+    if (inspection.suggestedExecPath.isEmpty() ||
+        !QFileInfo(project.filePath(inspection.suggestedExecPath)).isFile()) {
+        QMessageBox::warning(this, tr("Missing entry point"), tr("Specify an existing Python entry script."));
+        return;
+    }
+    if (!inspection.suggestedRequirementsPath.isEmpty() &&
+        !QFileInfo(project.filePath(inspection.suggestedRequirementsPath)).isFile()) {
+        QMessageBox::warning(this, tr("Missing requirements file"), tr("Choose an existing requirements file or leave the field empty."));
+        return;
+    }
     IniTemplate iniTemplate;
     const QString iniContents = iniTemplate.generate(settings, inspection);
 
@@ -306,7 +364,7 @@ void InstallerWindow::handleInstall()
     logMessage(tr("Copied launcher as %1").arg(settings.launcherArtifactName()));
 #if defined(Q_OS_WIN)
     if (settings.copyCliOnly) {
-        logMessage(tr("CLI-only mode: skipped copying Qt and other adjacent DLLs."));
+        logMessage(tr("CLI-only mode: copied the CLI launcher and non-Qt runtime libraries."));
     }
 #endif
 
@@ -317,6 +375,7 @@ void InstallerWindow::handleInstall()
 
 void InstallerWindow::handleUninstall()
 {
+    refreshInspection();
     SettingsModel settings = gatherSettings();
     if (settings.projectPath.isEmpty()) {
         QMessageBox::warning(this, tr("Missing information"), tr("Select a Python project directory to uninstall from."));
@@ -326,7 +385,7 @@ void InstallerWindow::handleUninstall()
     const auto response = QMessageBox::question(
         this,
         tr("Uninstall PyAppExec"),
-        tr("This will remove the launcher, copied DLLs, and PyAppExec config/state for this app. Continue?"),
+        tr("This will remove the PyAppExec-managed launcher, runtime files, configuration and state for this app. Continue?"),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
     if (response != QMessageBox::Yes) {
@@ -432,24 +491,30 @@ void InstallerWindow::showAboutQtDialog()
 
 void InstallerWindow::updateActionButtons()
 {
-    const bool hasProject = !projectPathEdit_->text().trimmed().isEmpty();
+    const bool hasProject = !projectPathEdit_->text().trimmed().isEmpty() &&
+                            QFileInfo(projectPathEdit_->text().trimmed()).isDir();
     if (installButton_) {
         installButton_->setEnabled(hasProject);
     }
 
-#if defined(Q_OS_WIN)
-    bool hasIni = false;
+    bool hasInstallation = false;
     if (hasProject) {
         const QString iniPath = QDir(projectPathEdit_->text()).filePath(QStringLiteral("pyappexec.ini"));
-        hasIni = QFileInfo::exists(iniPath);
+        hasInstallation = QFileInfo::exists(iniPath) ||
+            QFileInfo::exists(QDir(projectPathEdit_->text()).filePath(QStringLiteral(".pyappexec-install.json")));
     }
     if (uninstallButton_) {
-        uninstallButton_->setEnabled(hasProject && hasIni);
-        if (!hasIni) {
-            uninstallButton_->setToolTip(tr("pyappexec.ini not found in the selected directory."));
+        uninstallButton_->setEnabled(hasProject && hasInstallation);
+        if (!hasInstallation) {
+            uninstallButton_->setToolTip(tr("No PyAppExec installation found in the selected directory."));
         } else {
             uninstallButton_->setToolTip(QString());
         }
+    }
+#if defined(Q_OS_MAC)
+    if (createBundleButton_) {
+        createBundleButton_->setEnabled(hasProject &&
+            QFileInfo::exists(QDir(projectPathEdit_->text()).filePath(QStringLiteral("pyappexec.ini"))));
     }
 #endif
 }

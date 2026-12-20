@@ -11,6 +11,7 @@ struct InspectionResult
     bool success{false};
     QString suggestedAppName;
     QString suggestedExecPath;
+    QString suggestedRequirementsPath;
     QStringList notes;
 };
 

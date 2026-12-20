@@ -1,4 +1,5 @@
 #include "installer/SettingsModel.hpp"
+#include "AppPaths.hpp"
 
 namespace installer {
 
@@ -29,6 +30,19 @@ QString SettingsModel::executableFileName() const
 #else
     return base;
 #endif
+}
+
+bool SettingsModel::hasSafeExecutableName() const
+{
+    const QString name = executableFileName();
+    if (!AppPaths::safeFilename(name.toStdString())) {
+        return false;
+    }
+    const QString lowered = name.toLower();
+    return lowered != QStringLiteral("pyappexec.ini") &&
+           lowered != QStringLiteral("reset_pyappexec.sh") &&
+           lowered != QStringLiteral("reset_pyappexec.command") &&
+           !lowered.startsWith(QStringLiteral(".pyappexec-"));
 }
 
 QString SettingsModel::launcherArtifactName() const

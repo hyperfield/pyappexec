@@ -1,294 +1,482 @@
 #include "installer/BinaryPackager.hpp"
-
 #include "AppMetadata.hpp"
+#include "AppPaths.hpp"
+#include "SpecConfig.hpp"
+
 #include <array>
+#include <algorithm>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
-#include <QSet>
-#include <QSettings>
-#include <QTextStream>
-#include <QObject>
-#include <QIODevice>
-#include <QProcess>
-#include <QChar>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QLibraryInfo>
+#include <QMap>
+#include <QObject>
+#include <QProcess>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTemporaryDir>
-#ifdef Q_OS_WIN
-#include <windows.h>
-#endif
+#include <QTextStream>
+#include <stdexcept>
 
 namespace installer {
-
 namespace {
-bool copyFileOverwrite(const QString& source,
-                       const QString& destination,
-                       const QString& failureContext,
-                       QString* errorMessage)
+namespace fs = std::filesystem;
+
+const QString kManifest = QStringLiteral(".pyappexec-install.json");
+const QString kIni = QStringLiteral("pyappexec.ini");
+#if defined(Q_OS_MAC)
+const QString kReset = QStringLiteral("reset_pyappexec.command");
+#else
+const QString kReset = QStringLiteral("reset_pyappexec.sh");
+#endif
+
+fs::path pathOf(const QString& value)
 {
-    if (QFile::exists(destination) && !QFile::remove(destination)) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Failed to replace %1").arg(destination);
-        }
-        return false;
+    return AppPaths::fromUtf8(value.toStdString());
+}
+
+QString textOf(const fs::path& value)
+{
+    return QString::fromStdString(AppPaths::toUtf8(value));
+}
+
+[[noreturn]] void fail(const QString& message)
+{
+    throw std::runtime_error(message.toStdString());
+}
+
+bool artifactExists(const fs::path& path)
+{
+    return fs::exists(path) || AppPaths::isLink(path);
+}
+
+void writeFile(const QString& path, const QByteArray& contents)
+{
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        fail(QObject::tr("Unable to create directory for %1").arg(path));
     }
-    if (!QFile::copy(source, destination)) {
-        if (errorMessage) {
-            *errorMessage = failureContext.arg(source, destination);
-        }
-        return false;
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        file.write(contents) != contents.size() || !file.flush()) {
+        fail(QObject::tr("Unable to write %1").arg(path));
     }
-    return true;
+}
+
+QByteArray readFile(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        fail(QObject::tr("Unable to read %1").arg(path));
+    }
+    const QByteArray bytes = file.readAll();
+    if (file.error() != QFile::NoError) {
+        fail(QObject::tr("Unable to read %1").arg(path));
+    }
+    return bytes;
+}
+
+void copyFile(const QString& source, const QString& destination)
+{
+    if (!QDir().mkpath(QFileInfo(destination).absolutePath()) ||
+        !QFile::copy(source, destination)) {
+        fail(QObject::tr("Unable to copy %1 to %2").arg(source, destination));
+    }
+}
+
+// Installer-managed names always remain within the canonical project root.
+// Reject links in every existing destination component, including junctions.
+fs::path checkedTarget(const fs::path& root, const QString& relative)
+{
+    const auto path = pathOf(relative);
+    if (relative.isEmpty() || path.is_absolute() || path.has_root_name() ||
+        relative.contains(QLatin1Char('\\')) || relative.contains(QLatin1Char(':'))) {
+        fail(QObject::tr("Invalid installation path: %1").arg(relative));
+    }
+    fs::path target = root;
+    for (const auto& component : path) {
+        if (!AppPaths::safeFilename(AppPaths::toUtf8(component))) {
+            fail(QObject::tr("Invalid installation path: %1").arg(relative));
+        }
+        target /= component;
+        if (AppPaths::isLink(target)) {
+            fail(QObject::tr("Refusing to replace a linked path: %1").arg(textOf(target)));
+        }
+    }
+    return target;
 }
 
 QString launcherSourcePath(bool preferCli)
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
 #ifdef Q_OS_WIN
-    if (preferCli) {
-        const QString cliCandidate = appDir.filePath(QStringLiteral("pyappexec_cli.exe"));
-        if (QFileInfo::exists(cliCandidate)) {
-            return cliCandidate;
-        }
-        return {};
+    const QString name = preferCli ? QStringLiteral("pyappexec_cli.exe") : QStringLiteral("pyappexec.exe");
+#else
+    const QString name = preferCli ? QStringLiteral("pyappexec_cli") : QStringLiteral("pyappexec");
+#endif
+    const QString candidate = appDir.filePath(name);
+    if (QFileInfo(candidate).isFile()) {
+        return candidate;
     }
-    const QString exeCandidate = appDir.filePath(QStringLiteral("pyappexec.exe"));
-    if (QFileInfo::exists(exeCandidate)) {
-        return exeCandidate;
+#ifdef Q_OS_MAC
+    if (!preferCli) {
+        const QString bundled = appDir.filePath(
+            QStringLiteral("../Resources/PyAppExecLauncher.app/Contents/MacOS/pyappexec"));
+        if (QFileInfo(bundled).isFile()) {
+            return QFileInfo(bundled).canonicalFilePath();
+        }
     }
 #endif
-    if (preferCli) {
-        const QString cliGeneric = appDir.filePath(QStringLiteral("pyappexec_cli"));
-        if (QFileInfo::exists(cliGeneric)) {
-            return cliGeneric;
-        }
-        return {};
-    }
-    const QString generic = appDir.filePath(QStringLiteral("pyappexec"));
-    if (QFileInfo::exists(generic)) {
-        return generic;
-    }
     return {};
 }
 
-QString sanitizeAppId(const QString& appId)
+QByteArray fileDigest(const fs::path& path)
 {
-    QString cleaned;
-    cleaned.reserve(appId.size());
-    for (QChar ch : appId) {
-        if (ch.isLetterOrNumber()) {
-            cleaned.append(ch);
-        }
+    QFile file(textOf(path));
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file)) {
+        fail(QObject::tr("Unable to verify %1").arg(textOf(path)));
     }
-    if (cleaned.isEmpty()) {
-        cleaned = QStringLiteral("pyappexec");
-    }
-    if (cleaned.size() > 40) {
-        cleaned.truncate(40);
-    }
-    return cleaned;
+    return hash.result().toHex();
 }
 
-QString defaultConfigRoot(const QString& appId)
+QString artifactDigest(const fs::path& path)
 {
-    const QString sanitized = sanitizeAppId(appId);
-#if defined(Q_OS_WIN)
-    QString base = qEnvironmentVariable("LOCALAPPDATA");
-    if (base.isEmpty()) {
-        base = qEnvironmentVariable("APPDATA");
+    if (fs::is_regular_file(path)) {
+        return QString::fromLatin1(fileDigest(path));
     }
-    if (base.isEmpty()) {
-        base = QDir::currentPath();
+    if (!fs::is_directory(path) || AppPaths::isLink(path)) {
+        fail(QObject::tr("Invalid installation artifact: %1").arg(textOf(path)));
     }
-    return QDir(base).filePath(QStringLiteral("PyAppExec/%1").arg(sanitized));
-#elif defined(Q_OS_MAC)
-    QString home = qEnvironmentVariable("HOME");
-    if (home.isEmpty()) {
-        home = QDir::currentPath();
+    std::vector<fs::path> entries;
+    for (const auto& entry : fs::recursive_directory_iterator(path)) {
+        entries.push_back(entry.path());
     }
-    return QDir(home).filePath(QStringLiteral("Library/Application Support/PyAppExec/%1").arg(sanitized));
+    std::sort(entries.begin(), entries.end());
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const auto& entry : entries) {
+        hash.addData(textOf(entry.lexically_relative(path)).toUtf8());
+        hash.addData(QByteArray(1, '\0'));
+        if (AppPaths::isLink(entry)) {
+            hash.addData(QByteArray("link\0", 5));
+            hash.addData(textOf(fs::read_symlink(entry)).toUtf8());
+        } else if (fs::is_regular_file(entry)) {
+            hash.addData(QByteArray("file\0", 5));
+            hash.addData(fileDigest(entry));
+        } else if (fs::is_directory(entry)) {
+            hash.addData(QByteArray("dir\0", 4));
+        } else {
+            fail(QObject::tr("Unsupported installation artifact: %1").arg(textOf(entry)));
+        }
+        hash.addData(QByteArray(1, '\0'));
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
+
+bool legacyLauncher(const fs::path& path)
+{
+    if (AppPaths::isLink(path) || !fs::is_regular_file(path)) {
+        return false;
+    }
+    QFile file(textOf(path));
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray magic = file.peek(4);
+    if (!magic.startsWith("MZ") && magic != QByteArray("\x7f" "ELF", 4) &&
+        magic.toHex() != "feedface" && magic.toHex() != "feedfacf" &&
+        magic.toHex() != "cefaedfe" && magic.toHex() != "cffaedfe" &&
+        magic.toHex() != "cafebabe" && magic.toHex() != "cafebabf" &&
+        magic.toHex() != "bebafeca" && magic.toHex() != "bfbafeca") {
+        return false;
+    }
+    const QByteArray project(AppMetadata::kGithub.data(), static_cast<qsizetype>(AppMetadata::kGithub.size()));
+    const QByteArray help("PyAppExec - Cross-platform Python bootstrapper");
+    bool hasProject = false;
+    bool hasHelp = false;
+    QByteArray tail;
+    while (!file.atEnd()) {
+        const QByteArray bytes = file.read(65536);
+        if (bytes.isEmpty()) {
+            break;
+        }
+        const QByteArray chunk = tail + bytes;
+        hasProject = hasProject || chunk.contains(project);
+        hasHelp = hasHelp || chunk.contains(help);
+        if (hasProject && hasHelp) {
+            return true;
+        }
+        tail = chunk.right(128);
+    }
+    return false;
+}
+
+bool legacyReset(const fs::path& path)
+{
+    if (!fs::is_regular_file(path) || fs::file_size(path) > 65536 || AppPaths::isLink(path)) {
+        return false;
+    }
+    const auto content = readFile(textOf(path));
+    return content.contains("pyappexec.ini") &&
+           (content.contains("Removing virtual environment at") || content.contains("--reset-venv"));
+}
+
+struct Manifest {
+    QString launcher;
+    QMap<QString, QString> files;
+};
+
+bool launcherArtifact(const fs::path& target)
+{
+    if (legacyLauncher(target)) {
+        return true;
+    }
+#ifdef Q_OS_MAC
+    if (!AppPaths::isLink(target) && fs::is_directory(target / "Contents" / "MacOS")) {
+        for (const auto& entry : fs::directory_iterator(target / "Contents" / "MacOS")) {
+            if (legacyLauncher(entry.path())) {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+Manifest loadManifest(const fs::path& root)
+{
+    Manifest manifest;
+    const auto path = checkedTarget(root, kManifest);
+    if (!artifactExists(path)) {
+        return manifest;
+    }
+    QJsonParseError error;
+    const auto doc = QJsonDocument::fromJson(readFile(textOf(path)), &error);
+    const auto object = doc.object();
+    if (error.error != QJsonParseError::NoError || object.value("version").toInt() != 1 ||
+        !object.value("files").isObject()) {
+        fail(QObject::tr("Invalid PyAppExec installation manifest."));
+    }
+    manifest.launcher = object.value("launcher").toString();
+    if (manifest.launcher.contains(QLatin1Char('/')) ||
+        (!manifest.launcher.isEmpty() && !AppPaths::safeFilename(manifest.launcher.toStdString()))) {
+        fail(QObject::tr("Invalid installed launcher name."));
+    }
+    const auto files = object.value("files").toObject();
+    for (auto it = files.begin(); it != files.end(); ++it) {
+        const auto target = checkedTarget(root, it.key());
+        if (!it.value().isString() || it.value().toString().size() != 64 || it.key() == kManifest) {
+            fail(QObject::tr("Invalid PyAppExec installation manifest entry."));
+        }
+        const bool metadata = it.key() == kIni || it.key() == kReset;
+#ifdef Q_OS_WIN
+        const bool library = it.key().endsWith(QStringLiteral(".dll"), Qt::CaseInsensitive) &&
+            (!it.key().contains(QLatin1Char('/')) || it.key().startsWith(QStringLiteral("platforms/")));
 #else
-    QString xdg = qEnvironmentVariable("XDG_DATA_HOME");
-    QString base;
-    if (!xdg.isEmpty()) {
-        base = xdg;
-    } else {
-        QString home = qEnvironmentVariable("HOME");
-        if (home.isEmpty()) {
-            home = QDir::currentPath();
-        }
-        base = QDir(home).filePath(QStringLiteral(".local/share"));
-    }
-    return QDir(base).filePath(QStringLiteral("pyappexec/%1").arg(sanitized));
+        const bool library = false;
 #endif
+        const bool launcher = it.key() == manifest.launcher ||
+            (!it.key().contains(QLatin1Char('/')) && it.key().endsWith(QStringLiteral(".app")));
+        if (!metadata && !library && !launcher) {
+            fail(QObject::tr("Installation manifest contains an unexpected artifact: %1").arg(it.key()));
+        }
+        if (launcher && artifactExists(target) && artifactDigest(target) == it.value().toString() &&
+            !launcherArtifact(target)) {
+            fail(QObject::tr("Installation manifest refers to an unrecognized launcher."));
+        }
+        manifest.files.insert(it.key(), it.value().toString());
+    }
+    if (!manifest.launcher.isEmpty()) {
+        checkedTarget(root, manifest.launcher);
+    }
+    return manifest;
 }
 
-#if !defined(Q_OS_WIN)
-bool writeUninstallScript(const QString& scriptPath, const QString& sectionName, QString* errorMessage)
+QByteArray serializeManifest(const Manifest& manifest)
 {
-    const QString script = QStringLiteral(
-        "#!/bin/bash\n"
-        "set -euo pipefail\n"
-        "SCRIPT_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
-        "INI=\"$SCRIPT_DIR/pyappexec.ini\"\n"
-        "if [[ ! -f \"$INI\" ]]; then\n"
-        "  echo \"pyappexec.ini not found next to this script.\" >&2\n"
-        "  exit 1\n"
-        "fi\n"
-        "python3 - \"$INI\" <<'PY'\n"
-        "import configparser\n"
-        "import os\n"
-        "import pathlib\n"
-        "import shutil\n"
-        "import sys\n"
-        "\n"
-        "ini = pathlib.Path(sys.argv[1]).resolve()\n"
-        "cfg = configparser.ConfigParser()\n"
-        "if not cfg.read(ini):\n"
-        "    print(f\"Unable to read {ini}\", file=sys.stderr)\n"
-        "    sys.exit(1)\n"
-        "section = \"%1\"\n"
-        "if section not in cfg:\n"
-        "    print(f\"Missing section {section}\", file=sys.stderr)\n"
-        "    sys.exit(1)\n"
-        "\n"
-        "config_dir = ini.parent\n"
-        "python_app_dir = cfg.get(section, \"python_app_dir\", fallback=\".\") or \".\"\n"
-        "virtual_env_dir = cfg.get(section, \"virtual_env_dir\", fallback=\".venv\") or \".venv\"\n"
-        "config_root_val = cfg.get(section, \"config_root\", fallback=\"\")\n"
-        "app_id_val = cfg.get(section, \"app_id\", fallback=\"pyappexec\")\n"
-        "\n"
-        "python_app_path = (config_dir / pathlib.Path(python_app_dir)).resolve()\n"
-        "\n"
-        "def sanitize(app_id: str) -> str:\n"
-        "    cleaned = \"\".join(ch for ch in app_id if ch.isalnum())\n"
-        "    cleaned = cleaned[:40]\n"
-        "    return cleaned or \"pyappexec\"\n"
-        "\n"
-        "def default_config_root(app_id: str) -> pathlib.Path:\n"
-        "    aid = sanitize(app_id)\n"
-        "    home = pathlib.Path(os.environ.get(\"HOME\", \"~\")).expanduser()\n"
-        "    if sys.platform == \"darwin\":\n"
-        "        return home / \"Library\" / \"Application Support\" / \"PyAppExec\" / aid\n"
-        "    if sys.platform.startswith(\"linux\"):\n"
-        "        xdg = os.environ.get(\"XDG_DATA_HOME\")\n"
-        "        base = pathlib.Path(xdg) if xdg else home / \".local\" / \"share\"\n"
-        "        return base / \"pyappexec\" / aid\n"
-        "    return home / \".pyappexec\" / aid\n"
-        "\n"
-        "if config_root_val:\n"
-        "    config_root = pathlib.Path(config_root_val)\n"
-        "    if not config_root.is_absolute():\n"
-        "        config_root = (config_dir / config_root).resolve()\n"
-        "else:\n"
-        "    config_root = default_config_root(app_id_val)\n"
-        "if not virtual_env_dir:\n"
-        "    venv_path = (config_root / \"venv\").resolve()\n"
-        "else:\n"
-        "    venv_path = pathlib.Path(virtual_env_dir)\n"
-        "    if not venv_path.is_absolute():\n"
-        "        venv_path = (python_app_path / venv_path).resolve()\n"
-        "\n"
-        "if not venv_path.exists():\n"
-        "    print(f\"No virtual environment found at {venv_path}\")\n"
-        "    sys.exit(0)\n"
-        "\n"
-        "if not venv_path.is_dir():\n"
-        "    print(f\"{venv_path} exists but is not a directory; refusing to remove.\", file=sys.stderr)\n"
-        "    sys.exit(1)\n"
-        "\n"
-        "print(f\"Removing virtual environment at {venv_path}\")\n"
-        "shutil.rmtree(venv_path)\n"
-        "print(\"Done.\")\n"
-        "PY\n");
-
-    QFile scriptFile(scriptPath);
-    if (!scriptFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Failed to write uninstaller script at %1").arg(scriptPath);
-        }
-        return false;
+    QJsonObject files;
+    for (auto it = manifest.files.begin(); it != manifest.files.end(); ++it) {
+        files.insert(it.key(), it.value());
     }
-    QTextStream ts(&scriptFile);
-    ts << script.arg(sectionName);
-    scriptFile.close();
-    QFile::setPermissions(scriptPath, QFile::permissions(scriptPath) | QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther);
-    return true;
-}
-#endif
-
-#if defined(Q_OS_MAC)
-QString rewriteIniForBundledMac(const QString& iniContents)
-{
-    QStringList lines = iniContents.split(QLatin1Char('\n'));
-    bool inMacSection = false;
-    for (QString& line : lines) {
-        const QString trimmed = line.trimmed();
-        if (trimmed.startsWith(QLatin1Char('[')) && trimmed.endsWith(QLatin1Char(']'))) {
-            inMacSection = trimmed.compare(QStringLiteral("[MacOS:main]"), Qt::CaseInsensitive) == 0;
-        }
-        if (inMacSection && trimmed.startsWith(QStringLiteral("python_app_dir"))) {
-            line = QStringLiteral("python_app_dir = ../Resources/app");
-        }
-    }
-    return lines.join(QLatin1Char('\n'));
+    return QJsonDocument(QJsonObject{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("launcher"), manifest.launcher},
+        {QStringLiteral("files"), files}
+    }).toJson();
 }
 
-bool copyDirectoryRecursive(const QDir& sourceDir,
-                            const QString& destPath,
-                            const QString& skipPath,
-                            QString* errorMessage)
+struct Change {
+    QString relative;
+    bool install;
+};
+
+const QString kJournal = QStringLiteral(".transaction.json");
+
+void saveJournal(const fs::path& stage, const QJsonObject& journal)
 {
-    if (!sourceDir.exists()) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Source directory %1 does not exist.").arg(sourceDir.absolutePath());
-        }
-        return false;
+    QSaveFile file(textOf(stage) + QLatin1Char('/') + kJournal);
+    const auto data = QJsonDocument(journal).toJson(QJsonDocument::Compact);
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+        fail(QObject::tr("Unable to save installation recovery information."));
     }
+}
 
-    QDir destDir(destPath);
-    if (!destDir.exists() && !destDir.mkpath(QStringLiteral("."))) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Unable to create destination directory %1").arg(destPath);
-        }
-        return false;
-    }
-
-    const auto entries = sourceDir.entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries);
-    for (const QFileInfo& info : entries) {
-        const QString srcPath = info.absoluteFilePath();
-        if (srcPath.startsWith(skipPath)) {
+// The project lock is held by the caller. An interruption before the final
+// commit marker leaves all replaced files in the staging directory.
+void recoverTransactions(const fs::path& root)
+{
+    const QDir project(textOf(root));
+    const auto stages = project.entryInfoList(
+        {QStringLiteral(".pyappexec-stage-*"), QStringLiteral(".pyappexec-uninstall-*")},
+        QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+    for (const auto& info : stages) {
+        const auto stage = pathOf(info.absoluteFilePath());
+        const auto journalPath = stage / pathOf(kJournal);
+        if (!fs::is_regular_file(journalPath) || AppPaths::isLink(journalPath)) {
             continue;
         }
-        if (info.isDir() && info.fileName().endsWith(QStringLiteral(".app"), Qt::CaseInsensitive)) {
-            // Skip existing app bundles to avoid recursive copies/hangs.
-            continue;
+        const auto journal = QJsonDocument::fromJson(readFile(textOf(journalPath))).object();
+        if (journal.value("root").toString() != textOf(root) || !journal.value("changes").isArray()) {
+            fail(QObject::tr("Invalid recovery information in %1").arg(info.absoluteFilePath()));
         }
-
-        const QString relPath = sourceDir.relativeFilePath(srcPath);
-        const QString destEntry = destDir.filePath(relPath);
-
-        if (info.isDir()) {
-            QDir childDir(info.absoluteFilePath());
-            if (!copyDirectoryRecursive(childDir, destEntry, skipPath, errorMessage)) {
-                return false;
-            }
-        } else if (info.isFile()) {
-            if (!copyFileOverwrite(srcPath, destEntry,
-                                   QObject::tr("Failed to copy %1 to %2"),
-                                   errorMessage)) {
-                return false;
+        if (!journal.value("committed").toBool()) {
+            const auto changes = journal.value("changes").toArray();
+            for (qsizetype index = changes.size(); index > 0; --index) {
+                const auto change = changes.at(index - 1).toObject();
+                const QString relative = change.value("path").toString();
+                const auto target = checkedTarget(root, relative);
+                const auto backup = stage / ".backups" / std::to_string(index - 1);
+                const auto source = stage / pathOf(relative);
+                if (AppPaths::isLink(backup)) {
+                    fail(QObject::tr("Invalid installation backup."));
+                }
+                const bool installed = change.value("install").toBool() && !artifactExists(source);
+                if (artifactExists(backup) || (installed && !change.value("original").toBool())) {
+                    const bool metadata = relative == kManifest || relative == kIni || relative == kReset;
+#ifdef Q_OS_WIN
+                    const bool library = relative.endsWith(QStringLiteral(".dll"), Qt::CaseInsensitive) &&
+                        (!relative.contains(QLatin1Char('/')) || relative.startsWith(QStringLiteral("platforms/")));
+#else
+                    const bool library = false;
+#endif
+                    if (!metadata && !library && !launcherArtifact(backup) &&
+                        !launcherArtifact(target) && !launcherArtifact(source)) {
+                        fail(QObject::tr("Unrecognized artifact in the installation recovery information."));
+                    }
+                    if (artifactExists(target)) {
+                        const QString expected = change.value("digest").toString();
+                        if (!installed || expected.isEmpty() || artifactDigest(target) != expected) {
+                            fail(QObject::tr("An interrupted installation has modified files. Originals are in %1.")
+                                 .arg(textOf(stage / ".backups")));
+                        }
+                        AppPaths::removeTree(target);
+                    }
+                    if (artifactExists(backup)) {
+                        fs::rename(backup, target);
+                    }
+                }
             }
         }
+        AppPaths::removeTree(stage);
     }
+}
 
-    return true;
+void commitChanges(const fs::path& root, QTemporaryDir& temporary, const std::vector<Change>& changes)
+{
+    const fs::path stage = pathOf(temporary.path());
+    const fs::path backups = stage / ".backups";
+    fs::create_directory(backups);
+    QJsonArray recorded;
+    for (const auto& change : changes) {
+        const auto target = checkedTarget(root, change.relative);
+        recorded.append(QJsonObject{
+            {QStringLiteral("path"), change.relative},
+            {QStringLiteral("original"), artifactExists(target)},
+            {QStringLiteral("install"), change.install},
+            {QStringLiteral("digest"), change.install ?
+                artifactDigest(stage / pathOf(change.relative)) : QString{}}
+        });
+    }
+    QJsonObject journal{{QStringLiteral("root"), textOf(root)},
+                        {QStringLiteral("changes"), recorded},
+                        {QStringLiteral("committed"), false}};
+    saveJournal(stage, journal);
+    struct Applied {
+        fs::path target;
+        fs::path backup;
+        bool installed{false};
+    };
+    std::vector<Applied> applied;
+    applied.reserve(changes.size());
+    try {
+        for (const auto& change : changes) {
+            auto target = checkedTarget(root, change.relative);
+            auto source = stage / pathOf(change.relative);
+            Applied entry{target, {}, false};
+            if (artifactExists(target)) {
+                entry.backup = backups / std::to_string(applied.size());
+                fs::rename(target, entry.backup);
+            }
+            applied.push_back(std::move(entry));
+            if (change.install) {
+                fs::create_directories(target.parent_path());
+                fs::rename(source, target);
+                applied.back().installed = true;
+            }
+        }
+        journal.insert(QStringLiteral("committed"), true);
+        saveJournal(stage, journal);
+    } catch (...) {
+        bool restored = true;
+        for (auto it = applied.rbegin(); it != applied.rend(); ++it) {
+            try {
+                if (it->installed) {
+                    AppPaths::removeTree(it->target);
+                }
+                if (!it->backup.empty()) {
+                    fs::rename(it->backup, it->target);
+                }
+            } catch (const std::exception&) {
+                restored = false;
+            }
+        }
+        if (!restored) {
+            temporary.setAutoRemove(false);
+            fail(QObject::tr("Installation rollback could not finish. Original files are preserved in %1.")
+                 .arg(textOf(backups)));
+        }
+        throw;
+    }
+}
+
+QString shellQuote(QString value)
+{
+    value.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QStringLiteral("'") + value + QStringLiteral("'");
+}
+
+#ifndef Q_OS_WIN
+void writeResetScript(const QString& path, const QString& launcher)
+{
+    const QString body = QStringLiteral(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
+        "exec \"$SCRIPT_DIR/\"%1 --no-gui --reset-venv --config \"$SCRIPT_DIR/pyappexec.ini\"\n")
+        .arg(shellQuote(launcher));
+    writeFile(path, body.toUtf8());
+    if (!QFile::setPermissions(path, QFile::permissions(path) |
+                              QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther)) {
+        fail(QObject::tr("Unable to make the reset helper executable."));
+    }
 }
 #endif
-
 #ifdef Q_OS_MAC
 QString sanitizeIdentifierFragment(const QString& value)
 {
@@ -328,7 +516,7 @@ bool writeInfoPlist(const QString& contentsPath,
     if (!iconFileName.isEmpty()) {
         iconBlock = QStringLiteral(
             "  <key>CFBundleIconFile</key>\n"
-            "  <string>%1</string>\n").arg(iconFileName);
+            "  <string>%1</string>\n").arg(iconFileName.toHtmlEscaped());
     }
 
     const QString plist = QStringLiteral(
@@ -358,7 +546,7 @@ bool writeInfoPlist(const QString& contentsPath,
         "%5"
         "</dict>\n"
         "</plist>\n")
-        .arg(displayName, identifier, executableName, version, iconBlock);
+        .arg(displayName.toHtmlEscaped(), identifier.toHtmlEscaped(), executableName.toHtmlEscaped(), version, iconBlock);
 
     QFile plistFile(contentsPath + QStringLiteral("/Info.plist"));
     if (!plistFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
@@ -528,343 +716,351 @@ bool maybeAttachIcon(const SettingsModel& settings,
     }
     return true;
 }
-#endif
+
+QString rewriteBundledIni(const QString& original, const QDir& project)
+{
+    const SpecConfig config(pathOf(project.filePath(kIni)));
+    const auto state = AppPaths::stateFromConfig(config);
+    const auto root = pathOf(project.absolutePath());
+    const std::string section = "MacOS:main";
+    const auto entry = AppPaths::resolve(config.get_value(section, "exec_app_path", true), state.appDir);
+    const auto requirements = AppPaths::resolve(config.get_value(section, "requirements_file"), state.appDir);
+    if (!AppPaths::contains(root, state.appDir) || !AppPaths::contains(root, entry) ||
+        (!requirements.empty() && !AppPaths::contains(root, requirements))) {
+        fail(QObject::tr("The bundled entry point and requirements must belong to the selected project."));
+    }
+    QMap<QString, QString> replacements{
+        {QStringLiteral("python_app_dir"), QStringLiteral("../Resources/app/") +
+            textOf(AppPaths::normalize(state.appDir).lexically_relative(AppPaths::normalize(root)))},
+        {QStringLiteral("exec_app_path"), textOf(fs::relative(entry, state.appDir))},
+        {QStringLiteral("requirements_file"), requirements.empty() ? QString{} : textOf(fs::relative(requirements, state.appDir))},
+        {QStringLiteral("config_root"), QString{}},
+        {QStringLiteral("virtual_env_dir"), QString{}}
+    };
+    QStringList result;
+    bool macSection = false;
+    bool found = false;
+    auto appendMissing = [&] {
+        if (macSection) {
+            for (auto it = replacements.begin(); it != replacements.end(); ++it) {
+                result << it.key() + QStringLiteral(" = ") + it.value();
+            }
+            replacements.clear();
+        }
+    };
+    for (const auto& line : original.split(QLatin1Char('\n'))) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QLatin1Char('['))) {
+            appendMissing();
+            macSection = trimmed.startsWith(QStringLiteral("[MacOS:main]"));
+            found = found || macSection;
+        }
+        const QString key = trimmed.section(QLatin1Char('='), 0, 0).trimmed();
+        if (macSection && replacements.contains(key)) {
+            result << key + QStringLiteral(" = ") + replacements.take(key);
+        } else {
+            result << line;
+        }
+    }
+    appendMissing();
+    if (!found) {
+        fail(QObject::tr("The configuration is missing [MacOS:main]."));
+    }
+    return result.join(QLatin1Char('\n'));
 }
 
-bool BinaryPackager::install(const SettingsModel& settings,
-                             const QString& iniContents,
-                             QString* createdIniPath,
-                             QString* errorMessage,
-                             bool createBundle,
-                             bool writeIni) const
+void copyProject(const fs::path& root, const fs::path& destination,
+                 const fs::path& current, const Manifest& previous, const QString& launcher)
 {
-    QDir targetDir(settings.projectPath);
-    if (!targetDir.exists()) {
-        if (!targetDir.mkpath(QStringLiteral("."))) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Unable to create target directory.");
+    fs::create_directories(destination);
+    for (const auto& entry : fs::directory_iterator(current)) {
+        const auto relative = entry.path().lexically_relative(root);
+        const QString name = textOf(entry.path().filename());
+        if (name.startsWith(QStringLiteral(".pyappexec")) || name == QStringLiteral(".git") ||
+            name == QStringLiteral("__pycache__") || name.endsWith(QStringLiteral(".app")) ||
+            (entry.is_directory() && fs::exists(entry.path() / "pyvenv.cfg")) ||
+            (current == root && (previous.files.contains(textOf(relative)) ||
+                                name == kIni || name == kReset || (name == launcher && legacyLauncher(entry.path()))))) {
+            continue;
+        }
+        const auto target = destination / entry.path().filename();
+        if (AppPaths::isLink(entry.path())) {
+            const auto link = fs::read_symlink(entry.path());
+            if (link.is_absolute() || !AppPaths::contains(root, entry.path().parent_path() / link)) {
+                fail(QObject::tr("Cannot bundle a link outside the project: %1").arg(textOf(entry.path())));
             }
-            return false;
+            fs::copy_symlink(entry.path(), target);
+        } else if (entry.is_directory()) {
+            copyProject(root, target, entry.path(), previous, launcher);
+        } else if (entry.is_regular_file()) {
+            fs::copy_file(entry.path(), target);
         }
     }
+}
 
-    QString iniPath;
-    if (writeIni) {
-        iniPath = targetDir.filePath(QStringLiteral("pyappexec.ini"));
-        QFile iniFile(iniPath);
-        if (!iniFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Failed to write %1").arg(iniPath);
-            }
-            return false;
-        }
-        QTextStream stream(&iniFile);
-        stream << iniContents;
-        iniFile.close();
+void runDeployment(const QString& program, const QStringList& args, const QString& action)
+{
+    QProcess process;
+    process.start(program, args);
+    if (!process.waitForStarted() || !process.waitForFinished(120000) ||
+        process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        fail(QObject::tr("%1 failed: %2").arg(action, QString::fromLocal8Bit(process.readAllStandardError())));
+    }
+}
 
-        if (createdIniPath) {
-            *createdIniPath = iniPath;
+void stageMacBundle(const SettingsModel& settings, const QString& source, const QString& bundle,
+                    const QString& iniContents, const QDir& project, const Manifest& previous,
+                    bool selfContained)
+{
+    const QString contents = bundle + QStringLiteral("/Contents");
+    const QString macos = contents + QStringLiteral("/MacOS");
+    const QString resources = contents + QStringLiteral("/Resources");
+    const QDir sourceDir(QFileInfo(source).absolutePath());
+    const QString sourceBundle = QFileInfo(sourceDir.filePath(QStringLiteral("../.."))).canonicalFilePath();
+    const bool deployedTemplate = sourceBundle.endsWith(QStringLiteral("PyAppExecLauncher.app"));
+    if (deployedTemplate) {
+        fs::copy(pathOf(sourceBundle), pathOf(bundle),
+                 fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+    }
+    if (!QDir().mkpath(macos) || !QDir().mkpath(resources)) {
+        fail(QObject::tr("Unable to create the macOS bundle."));
+    }
+    const QString destination = macos + QLatin1Char('/') + settings.executableFileName();
+    if (deployedTemplate) {
+        const QString templateExecutable = macos + QStringLiteral("/pyappexec");
+        if (templateExecutable != destination && !QFile::rename(templateExecutable, destination)) {
+            fail(QObject::tr("Unable to rename the deployed launcher."));
         }
-    } else if (createdIniPath) {
-        *createdIniPath = targetDir.filePath(QStringLiteral("pyappexec.ini"));
+    } else {
+        copyFile(source, destination);
+    }
+    QString error;
+    QString icon;
+    if (!maybeAttachIcon(settings, resources, &icon, &error) ||
+        !writeInfoPlist(contents, settings, settings.executableFileName(), icon, &error)) {
+        fail(error);
+    }
+    if (selfContained) {
+        const auto root = pathOf(project.absolutePath());
+        copyProject(root, pathOf(resources + QStringLiteral("/app")), root, previous,
+                    settings.executableFileName());
+        writeFile(macos + QLatin1Char('/') + kIni, rewriteBundledIni(iniContents, project).toUtf8());
+        writeResetScript(macos + QLatin1Char('/') + kReset, settings.executableFileName());
     }
 
-#if !defined(Q_OS_WIN)
-    const QString uninstallScriptName =
-#  if defined(Q_OS_MAC)
-        QStringLiteral("reset_pyappexec.command");
-#  else
-        QStringLiteral("reset_pyappexec.sh");
-#  endif
-    const QString uninstallScriptPath = targetDir.filePath(uninstallScriptName);
-    const QString uninstallSection =
-#  if defined(Q_OS_MAC)
-        QStringLiteral("MacOS:main");
-#  else
-        QStringLiteral("Linux:main");
-#  endif
-    if (!writeUninstallScript(uninstallScriptPath, uninstallSection, errorMessage)) {
-        return false;
+    if (!deployedTemplate) {
+        QString deploy = QStandardPaths::findExecutable(QStringLiteral("macdeployqt"),
+            {QLibraryInfo::path(QLibraryInfo::BinariesPath)});
+        if (deploy.isEmpty()) {
+            deploy = QStandardPaths::findExecutable(QStringLiteral("macdeployqt"));
+        }
+        if (deploy.isEmpty()) {
+            fail(QObject::tr("macdeployqt or a deployed launcher template is required to create a portable bundle."));
+        }
+        runDeployment(deploy, {bundle, QStringLiteral("-always-overwrite"), QStringLiteral("-no-strip")},
+                      QObject::tr("macOS dependency deployment"));
     }
+    const QString identity = qEnvironmentVariable("CODESIGN_IDENTITY", QStringLiteral("-"));
+    if (!identity.isEmpty()) {
+        runDeployment(QStringLiteral("/usr/bin/codesign"),
+                      {QStringLiteral("--force"), QStringLiteral("--deep"),
+                       QStringLiteral("--timestamp=none"), QStringLiteral("--sign"), identity, bundle},
+                      QObject::tr("Code signing"));
+    }
+}
 #endif
 
-    const QString sourceLauncher = launcherSourcePath(settings.copyCliOnly);
-    if (sourceLauncher.isEmpty()) {
-        if (errorMessage) {
-            *errorMessage = settings.copyCliOnly
-                ? QObject::tr("Could not locate the CLI launcher (pyappexec_cli) near the installer.")
-                : QObject::tr("Could not locate pyappexec binary near the installer.");
-        }
-        return false;
-    }
+} // namespace
 
-#if defined(Q_OS_MAC)
-    if (createBundle) {
-        const QString bundlePath = targetDir.filePath(settings.bundleName());
-        QDir bundleDir(bundlePath);
-        if (bundleDir.exists()) {
-            if (!bundleDir.removeRecursively()) {
-                if (errorMessage) {
-                    *errorMessage = QObject::tr("Unable to replace existing bundle at %1").arg(bundlePath);
+bool BinaryPackager::install(const SettingsModel& settings, const QString& iniContents,
+                             QString* createdIniPath, QString* errorMessage,
+                             bool createBundle, bool writeIni) const
+{
+    try {
+        if (!settings.hasSafeExecutableName()) {
+            fail(QObject::tr("Choose a launcher filename without path separators or reserved names."));
+        }
+        const QFileInfo projectInfo(settings.projectPath);
+        if (!projectInfo.isDir()) {
+            fail(QObject::tr("Select an existing Python project directory."));
+        }
+        const QDir project(projectInfo.canonicalFilePath());
+        const fs::path root = pathOf(project.absolutePath());
+        AppPaths::Lock lock(root / ".pyappexec-install.lock");
+        recoverTransactions(root);
+
+        const QString source = launcherSourcePath(settings.copyCliOnly);
+        if (source.isEmpty()) {
+            fail(QObject::tr("Could not locate the requested PyAppExec launcher near the installer."));
+        }
+        const Manifest previous = loadManifest(root);
+        QTemporaryDir stage(project.filePath(QStringLiteral(".pyappexec-stage-XXXXXX")));
+        if (!stage.isValid()) {
+            fail(QObject::tr("Unable to stage installation in the selected project."));
+        }
+        const QDir staged(stage.path());
+        QStringList artifacts;
+        const QString launcher = settings.launcherArtifactName();
+
+        if (writeIni) {
+            writeFile(staged.filePath(kIni), iniContents.toUtf8());
+            artifacts << kIni;
+        }
+
+#ifdef Q_OS_MAC
+        stageMacBundle(settings, source, staged.filePath(launcher), iniContents,
+                       project, previous, createBundle && settings.bundleProject);
+#else
+        Q_UNUSED(createBundle);
+        copyFile(source, staged.filePath(launcher));
+#ifdef Q_OS_UNIX
+        if (!QFile::setPermissions(staged.filePath(launcher), QFile::permissions(staged.filePath(launcher)) |
+                                   QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther)) {
+            fail(QObject::tr("Unable to make the launcher executable."));
+        }
+#endif
+#endif
+        artifacts << launcher;
+
+#ifndef Q_OS_WIN
+        QString resetLauncher = launcher;
+#ifdef Q_OS_MAC
+        resetLauncher += QStringLiteral("/Contents/MacOS/") + settings.executableFileName();
+#endif
+        writeResetScript(staged.filePath(kReset), resetLauncher);
+        artifacts << kReset;
+#else
+        const QDir sourceDir(QFileInfo(source).absolutePath());
+        const auto dlls = sourceDir.entryInfoList({QStringLiteral("*.dll")}, QDir::Files | QDir::NoSymLinks);
+        for (const auto& dll : dlls) {
+            if (settings.copyCliOnly && dll.fileName().startsWith(QStringLiteral("Qt6"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            copyFile(dll.absoluteFilePath(), staged.filePath(dll.fileName()));
+            artifacts << dll.fileName();
+        }
+        if (!settings.copyCliOnly) {
+            QDirIterator plugins(sourceDir.filePath(QStringLiteral("platforms")),
+                                 QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+            while (plugins.hasNext()) {
+                const QString plugin = plugins.next();
+                const QString relative = sourceDir.relativeFilePath(plugin);
+                copyFile(plugin, staged.filePath(relative));
+                artifacts << relative;
+            }
+        }
+#endif
+
+        Manifest next = writeIni ? Manifest{} : previous;
+        next.launcher = launcher;
+        std::vector<Change> changes;
+        for (const auto& relative : artifacts) {
+            const auto target = checkedTarget(root, relative);
+            const QString digest = artifactDigest(pathOf(staged.filePath(relative)));
+            if (artifactExists(target)) {
+                const QString current = artifactDigest(target);
+                const bool owned = previous.files.value(relative) == current;
+                const bool permittedLegacy = (relative == launcher && legacyLauncher(target)) ||
+                                             (relative == kReset && legacyReset(target));
+                if (relative == kIni || owned || permittedLegacy) {
+                    // The UI explicitly approves replacement of a prior INI.
+                } else if (relative != launcher && current == digest) {
+                    // An identical shared library or plugin can be reused
+                    // without taking ownership of the application's file.
+                    continue;
+                } else {
+                    fail(QObject::tr("An unrelated or modified file already exists at %1. Choose another name or location.")
+                         .arg(textOf(target)));
                 }
-                return false;
             }
+            next.files.insert(relative, digest);
+            changes.push_back({relative, true});
         }
-        const QString contentsPath = bundlePath + QStringLiteral("/Contents");
-        const QString macosPath = contentsPath + QStringLiteral("/MacOS");
-        const QString resourcesPath = contentsPath + QStringLiteral("/Resources");
-        if (!QDir().mkpath(macosPath) || !QDir().mkpath(resourcesPath)) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Failed to create bundle structure at %1").arg(bundlePath);
-            }
-            return false;
-        }
-
-        const QString destLauncher = macosPath + QLatin1Char('/') + settings.executableFileName();
-        if (QFile::exists(destLauncher)) {
-            QFile::remove(destLauncher);
-        }
-        if (!QFile::copy(sourceLauncher, destLauncher)) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Failed to copy launcher binary into bundle.");
-            }
-            return false;
-        }
-        QFile::setPermissions(destLauncher, QFile::permissions(destLauncher) | QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther);
-
-        QString iconFileName;
-        if (!maybeAttachIcon(settings, resourcesPath, &iconFileName, errorMessage)) {
-            return false;
-        }
-
-        if (!writeInfoPlist(contentsPath, settings, settings.executableFileName(), iconFileName, errorMessage)) {
-            return false;
-        }
-
-        if (settings.bundleProject) {
-            const QString resourcesAppPath = resourcesPath + QStringLiteral("/app");
-            const QString skipPath = QDir(bundlePath).absolutePath();
-            if (!copyDirectoryRecursive(QDir(settings.projectPath), resourcesAppPath, skipPath, errorMessage)) {
-                return false;
-            }
-
-            const QString bundledIniPath = macosPath + QStringLiteral("/pyappexec.ini");
-            const QString bundledResetPath = macosPath + QStringLiteral("/reset_pyappexec.command");
-            const QString adjustedIni = rewriteIniForBundledMac(iniContents);
-
-            QFile bundledIni(bundledIniPath);
-            if (!bundledIni.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                if (errorMessage) {
-                    *errorMessage = QObject::tr("Failed to write bundled INI at %1").arg(bundledIniPath);
+        if (writeIni) {
+            for (auto it = previous.files.begin(); it != previous.files.end(); ++it) {
+                if (artifacts.contains(it.key())) {
+                    continue;
                 }
-                return false;
-            }
-            QTextStream bundledStream(&bundledIni);
-            bundledStream << adjustedIni;
-            bundledIni.close();
-
-            if (!writeUninstallScript(bundledResetPath, QStringLiteral("MacOS:main"), errorMessage)) {
-                return false;
-            }
-
-            const QString identity = qEnvironmentVariable("CODESIGN_IDENTITY", QStringLiteral("-"));
-            if (!identity.isEmpty()) {
-                QProcess signer;
-                signer.start(QStringLiteral("codesign"),
-                             QStringList() << QStringLiteral("--force")
-                                           << QStringLiteral("--deep")
-                                           << QStringLiteral("--timestamp=none")
-                                           << QStringLiteral("--sign") << identity
-                                           << bundlePath);
-                if (!signer.waitForFinished(120000) || signer.exitStatus() != QProcess::NormalExit || signer.exitCode() != 0) {
-                    if (errorMessage) {
-                        *errorMessage = QObject::tr("codesign failed for %1: %2").arg(bundlePath, QString::fromLocal8Bit(signer.readAllStandardError()));
-                    }
+                const auto target = checkedTarget(root, it.key());
+                if (artifactExists(target) && artifactDigest(target) == it.value()) {
+                    changes.push_back({it.key(), false});
                 }
             }
+        }
+        writeFile(staged.filePath(kManifest), serializeManifest(next));
+        changes.push_back({kManifest, true});
+        commitChanges(root, stage, changes);
+        if (createdIniPath) {
+            *createdIniPath = project.filePath(kIni);
         }
         return true;
-    }
-#endif
-    const QString destLauncher = targetDir.filePath(settings.executableFileName());
-    if (QFile::exists(destLauncher)) {
-        QFile::remove(destLauncher);
-    }
-    if (!QFile::copy(sourceLauncher, destLauncher)) {
+    } catch (const std::exception& error) {
         if (errorMessage) {
-            *errorMessage = QObject::tr("Failed to copy launcher binary to %1").arg(destLauncher);
+            *errorMessage = QString::fromUtf8(error.what());
         }
         return false;
     }
+}
 
-#ifdef Q_OS_WIN
-    if (!settings.copyCliOnly) {
-        // Bundle the Qt platform plugin and Qt/third-party DLLs that sit next to the launcher
-        const QString sourceDir = QFileInfo(sourceLauncher).absolutePath();
-        const QString platformDir = sourceDir + QStringLiteral("/platforms");
-        if (QDir(platformDir).exists()) {
-            const QString destPlatformDir = targetDir.filePath(QStringLiteral("platforms"));
-            if (!QDir().mkpath(destPlatformDir)) {
-                if (errorMessage) {
-                    *errorMessage = QObject::tr("Failed to create platforms directory at %1").arg(destPlatformDir);
+bool BinaryPackager::uninstall(const SettingsModel& settings, QString* errorMessage) const
+{
+    try {
+        const QFileInfo projectInfo(settings.projectPath);
+        if (!projectInfo.exists()) {
+            return true;
+        }
+        if (!projectInfo.isDir() || !settings.hasSafeExecutableName()) {
+            fail(QObject::tr("Invalid project or launcher name."));
+        }
+        const QDir project(projectInfo.canonicalFilePath());
+        const fs::path root = pathOf(project.absolutePath());
+        AppPaths::Lock lock(root / ".pyappexec-install.lock");
+        recoverTransactions(root);
+
+        const auto ini = checkedTarget(root, kIni);
+        const Manifest manifest = loadManifest(root);
+        std::vector<Change> changes;
+        if (!manifest.files.isEmpty()) {
+            for (auto it = manifest.files.begin(); it != manifest.files.end(); ++it) {
+                const auto target = checkedTarget(root, it.key());
+                if (artifactExists(target) && (it.key() == kIni || artifactDigest(target) == it.value())) {
+                    changes.push_back({it.key(), false});
                 }
-                return false;
             }
-            QDirIterator it(platformDir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-            while (it.hasNext()) {
-                const QString sourcePath = it.next();
-                const QString relativePath = QDir(platformDir).relativeFilePath(sourcePath);
-                const QString destPath = destPlatformDir + QLatin1Char('/') + relativePath;
-                const QString parentDir = QFileInfo(destPath).absolutePath();
-                QDir().mkpath(parentDir);
-                if (!copyFileOverwrite(sourcePath, destPath,
-                                       QObject::tr("Failed to copy Qt platform plugin from %1 to %2"),
-                                       errorMessage)) {
-                    return false;
-                }
+            changes.push_back({kManifest, false});
+        } else {
+            // Older installers did not record file ownership. Remove only
+            // recognizable launcher/reset files and the explicit configuration.
+            const auto launcher = checkedTarget(root, settings.executableFileName());
+            if (legacyLauncher(launcher)) {
+                changes.push_back({settings.executableFileName(), false});
+            }
+            if (legacyReset(checkedTarget(root, kReset))) {
+                changes.push_back({kReset, false});
             }
         }
-
-        QDirIterator dllIt(sourceDir, QStringList{QStringLiteral("*.dll")}, QDir::Files | QDir::NoSymLinks);
-        while (dllIt.hasNext()) {
-            const QString dllPath = dllIt.next();
-            const QString fileName = QFileInfo(dllPath).fileName();
-            const QString destPath = targetDir.filePath(fileName);
-            if (!copyFileOverwrite(dllPath, destPath,
-                                   QObject::tr("Failed to copy runtime library from %1 to %2"),
-                                   errorMessage)) {
-                return false;
+        if (fs::is_regular_file(ini)) {
+            const SpecConfig config(ini);
+            const auto state = AppPaths::stateFromConfig(config);
+            AppPaths::StateLocks stateLocks(state);
+            AppPaths::removeManagedState(state);
+            if (std::none_of(changes.begin(), changes.end(),
+                             [](const Change& change) { return change.relative == kIni; })) {
+                changes.push_back({kIni, false});
             }
         }
+        QTemporaryDir stage(project.filePath(QStringLiteral(".pyappexec-uninstall-XXXXXX")));
+        if (!stage.isValid()) {
+            fail(QObject::tr("Unable to stage uninstallation."));
+        }
+        commitChanges(root, stage, changes);
+        return true;
+    } catch (const std::exception& error) {
+        if (errorMessage) {
+            *errorMessage = QString::fromUtf8(error.what());
+        }
+        return false;
     }
-#endif
-
-#ifdef Q_OS_UNIX
-    QFile::setPermissions(destLauncher, QFile::permissions(destLauncher) | QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther);
-#endif
-
-    return true;
 }
 
 } // namespace installer
-
-bool installer::BinaryPackager::uninstall(const SettingsModel& settings, QString* errorMessage) const
-{
-    QDir targetDir(settings.projectPath);
-    if (!targetDir.exists()) {
-        return true; // nothing to do
-    }
-
-    const QString iniPath = targetDir.filePath(QStringLiteral("pyappexec.ini"));
-
-    const QString launcherPath = targetDir.filePath(settings.executableFileName());
-    if (QFile::exists(launcherPath) && !QFile::remove(launcherPath)) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Failed to remove launcher at %1").arg(launcherPath);
-        }
-        return false;
-    }
-
-#if defined(Q_OS_MAC)
-    const QString bundlePath = targetDir.filePath(settings.bundleName());
-    if (QFileInfo::exists(bundlePath)) {
-        QDir bundleDir(bundlePath);
-        if (!bundleDir.removeRecursively()) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Failed to remove bundled app at %1").arg(bundlePath);
-            }
-            return false;
-        }
-    }
-#endif
-
-    if (QFile::exists(iniPath) && !QFile::remove(iniPath)) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Failed to remove %1").arg(iniPath);
-        }
-        return false;
-    }
-
-#if defined(Q_OS_WIN)
-    const QString platformsDir = targetDir.filePath(QStringLiteral("platforms"));
-    if (QDir(platformsDir).exists()) {
-        if (!QDir(platformsDir).removeRecursively()) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Failed to remove Qt platforms directory at %1").arg(platformsDir);
-            }
-            return false;
-        }
-    }
-
-    // Remove DLLs that we would have copied alongside the launcher
-    const QString sourceLauncher = launcherSourcePath(settings.copyCliOnly);
-    if (!sourceLauncher.isEmpty()) {
-        const QString sourceDir = QFileInfo(sourceLauncher).absolutePath();
-        QSet<QString> dllNames;
-        QDirIterator dllIt(sourceDir, QStringList{QStringLiteral("*.dll")}, QDir::Files | QDir::NoSymLinks);
-        while (dllIt.hasNext()) {
-            dllIt.next();
-            dllNames.insert(dllIt.fileName().toLower());
-        }
-        for (const QString& dllName : dllNames) {
-            const QString destPath = targetDir.filePath(dllName);
-            if (QFile::exists(destPath) && !QFile::remove(destPath)) {
-                if (errorMessage) {
-                    *errorMessage = QObject::tr("Failed to remove %1").arg(destPath);
-                }
-                return false;
-            }
-        }
-    }
-#endif
-
-    // Remove the config directory associated with this app id
-    QString appId = settings.appId.trimmed();
-    const QString section =
-#if defined(Q_OS_MAC)
-        QStringLiteral("MacOS:main");
-#elif defined(Q_OS_WIN)
-        QStringLiteral("Windows:main");
-#else
-        QStringLiteral("Linux:main");
-#endif
-
-    QString configRoot;
-    if (QFile::exists(iniPath)) {
-        QSettings ini(iniPath, QSettings::IniFormat);
-        if (ini.childGroups().contains(section)) {
-            ini.beginGroup(section);
-            const QString iniAppId = ini.value(QStringLiteral("app_id")).toString().trimmed();
-            if (!iniAppId.isEmpty()) {
-                appId = iniAppId;
-            }
-            configRoot = ini.value(QStringLiteral("config_root")).toString().trimmed();
-            ini.endGroup();
-        }
-    }
-
-    const QString sanitizedId = sanitizeAppId(appId);
-
-    QDir configDir;
-    if (!configRoot.isEmpty()) {
-        QFileInfo info(configRoot);
-        if (info.isRelative()) {
-            configDir = QDir(targetDir.absoluteFilePath(configRoot));
-        } else {
-            configDir = QDir(configRoot);
-        }
-    } else {
-        configDir = QDir(defaultConfigRoot(sanitizedId));
-    }
-
-    if (configDir.exists()) {
-        if (!configDir.removeRecursively()) {
-            if (errorMessage) {
-                *errorMessage = QObject::tr("Failed to remove config directory at %1").arg(configDir.absolutePath());
-            }
-            return false;
-        }
-    }
-
-    return true;
-}
