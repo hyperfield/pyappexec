@@ -198,13 +198,14 @@ PyAppExec ships with an optional Qt-based installer that can scaffold a launcher
 
 - Browse to a Python project root and auto-detect the entry point and requirements file.
 - Pick an application name and the name of the copied launcher binary (the PyAppExec executable is copied and renamed accordingly).
+- Choose the CLI-only launcher on Linux, Windows or macOS to distribute the command-line bootstrapper.
 - On macOS, optionally provide a high-resolution PNG/ICNS icon (otherwise the default PyAppExec icon is used) and the installer will bake it into the generated `.app` bundle.
 - Generate a starter `pyappexec.ini` for Linux/Windows/macOS with the common defaults (including the “hide GUI after successful runs” flag).
 - Open the generated INI in your default editor so you can tweak paths before shipping (the installer simply provides a solid baseline).
 
 **Packaging the installer as a macOS `.app`**
 
-- Run `./scripts/package_installer_app.sh` to produce `dist/PyAppExec_Installer.<version>.<arch>.app`. The script builds the installer and a reusable launcher bundle, deploys their Qt and runtime dependencies with `macdeployqt`, and verifies the resulting code signature. Set `CODESIGN_IDENTITY` to use your signing certificate. macOS distribution may additionally require notarization.
+- Run `./scripts/package_installer_app.sh` to produce `dist/PyAppExec_Installer.<version>.<arch>.app`. The script builds the installer and reusable GUI and CLI launcher bundles, deploys their runtime dependencies with `macdeployqt`, and verifies the resulting code signature. Set `CODESIGN_IDENTITY` to use your signing certificate. macOS distribution may additionally require notarization.
 - Distribute `PyAppExec_Installer…app` directly to customers. When they launch it, they can browse to their Python project, (optionally) supply an icon, and the installer will drop the PyAppExec launcher + `pyappexec.ini` alongside the project, ready for redistribution on Linux, Windows, or macOS.
 - On macOS/Linux, the installer drops a `reset_pyappexec.command`/`reset_pyappexec.sh` helper next to the INI/launcher. It invokes the launcher’s `--reset-venv` option, which uses the same path resolution and ownership checks as provisioning.
 - On macOS, you can opt to create a self-contained `.app` that embeds your Python project under `Contents/Resources/app`, the launcher, and `pyappexec.ini` (rewritten to point at the bundled sources). The installer attempts an ad-hoc codesign; set `CODESIGN_IDENTITY` to sign with your certificate.

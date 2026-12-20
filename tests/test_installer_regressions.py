@@ -29,8 +29,25 @@ class InstallerTests(unittest.TestCase):
     def tearDown(self):
         self.workspace.cleanup()
 
-    def install(self, folder, name="launcher", driver=None):
-        return run([driver or self.driver, "install", folder, name], cwd=folder, env=self.env)
+    def install(self, folder, name="launcher", driver=None, cli_only=False):
+        operation = "install-cli" if cli_only else "install"
+        return run([driver or self.driver, operation, folder, name], cwd=folder, env=self.env)
+
+    def test_cli_only_installs_the_command_line_launcher(self):
+        folder = self.root / "cli-project"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('APP_RAN')\n")
+        assert_ok(self.install(folder, cli_only=True))
+        ini = folder / "pyappexec.ini"
+        self.assertIn("GUI = false\n", ini.read_text())
+        if OS_PREFIX == "MacOS":
+            launcher = folder / "launcher.app" / "Contents" / "MacOS" / "launcher"
+        else:
+            launcher = folder / ("launcher" + SUFFIX)
+            self.assertEqual(launcher.read_bytes(), self.cli.read_bytes())
+        result = run([launcher, "--config", ini], cwd=folder, env=self.env)
+        assert_ok(result)
+        self.assertIn("APP_RAN", result.stdout)
 
     def test_installer_preserves_existing_files(self):
         folder = self.root / "project"

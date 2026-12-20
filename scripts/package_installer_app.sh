@@ -25,6 +25,7 @@ trap 'rm -rf -- "$staging"' EXIT
 
 make_bundle() {
     local bundle="$1" executable="$2" display="$3" identifier="$4"
+    shift 4
     mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
     cp "$build_directory/$executable" "$bundle/Contents/MacOS/$executable"
     cp resources/icons/macos/PyAppExec.icns "$bundle/Contents/Resources/PyAppExec.icns"
@@ -45,17 +46,20 @@ make_bundle() {
 </plist>
 PLIST
     plutil -lint "$bundle/Contents/Info.plist"
-    "$deploy" "$bundle" -always-overwrite -no-strip
+    "$deploy" "$bundle" -always-overwrite -no-strip "$@"
 }
 
 installer="$staging/PyAppExec_Installer.$version.$architecture.app"
 launcher="$staging/PyAppExecLauncher.app"
+cli_launcher="$staging/PyAppExecCliLauncher.app"
 make_bundle "$installer" pyappexec_installer "PyAppExec Installer" net.quicknode.pyappexec.installer
 make_bundle "$launcher" pyappexec "PyAppExec" net.quicknode.pyappexec.launcher
+make_bundle "$cli_launcher" pyappexec_cli "PyAppExec CLI" net.quicknode.pyappexec.cli -no-plugins
 
-# The installer copies this already deployed bundle on customers' machines,
+# The installer copies the selected deployed bundle on customers' machines,
 # where Homebrew, Qt, and macdeployqt may be unavailable.
 mv "$launcher" "$installer/Contents/Resources/PyAppExecLauncher.app"
+mv "$cli_launcher" "$installer/Contents/Resources/PyAppExecCliLauncher.app"
 /usr/bin/codesign --force --deep --timestamp=none --sign "$identity" "$installer"
 /usr/bin/codesign --verify --deep --strict "$installer"
 

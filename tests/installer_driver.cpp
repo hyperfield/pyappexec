@@ -17,6 +17,7 @@ int main(int argc, char** argv)
     settings.appName = QStringLiteral("Regression fixture");
     settings.executableName = args[3];
     settings.appId = QStringLiteral("REVIEW0001");
+    settings.copyCliOnly = args[1] == QStringLiteral("install-cli");
     installer::BinaryPackager packager;
     QString error;
     bool ok = false;

@@ -125,12 +125,12 @@ QString launcherSourcePath(bool preferCli)
         return candidate;
     }
 #ifdef Q_OS_MAC
-    if (!preferCli) {
-        const QString bundled = appDir.filePath(
-            QStringLiteral("../Resources/PyAppExecLauncher.app/Contents/MacOS/pyappexec"));
-        if (QFileInfo(bundled).isFile()) {
-            return QFileInfo(bundled).canonicalFilePath();
-        }
+    const QString templateName = preferCli ? QStringLiteral("PyAppExecCliLauncher.app")
+                                          : QStringLiteral("PyAppExecLauncher.app");
+    const QString bundled = appDir.filePath(
+        QStringLiteral("../Resources/%1/Contents/MacOS/%2").arg(templateName, name));
+    if (QFileInfo(bundled).isFile()) {
+        return QFileInfo(bundled).canonicalFilePath();
     }
 #endif
     return {};
@@ -817,7 +817,9 @@ void stageMacBundle(const SettingsModel& settings, const QString& source, const 
     const QString resources = contents + QStringLiteral("/Resources");
     const QDir sourceDir(QFileInfo(source).absolutePath());
     const QString sourceBundle = QFileInfo(sourceDir.filePath(QStringLiteral("../.."))).canonicalFilePath();
-    const bool deployedTemplate = sourceBundle.endsWith(QStringLiteral("PyAppExecLauncher.app"));
+    const QString templateName = settings.copyCliOnly ? QStringLiteral("PyAppExecCliLauncher.app")
+                                                     : QStringLiteral("PyAppExecLauncher.app");
+    const bool deployedTemplate = QFileInfo(sourceBundle).fileName() == templateName;
     if (deployedTemplate) {
         fs::copy(pathOf(sourceBundle), pathOf(bundle),
                  fs::copy_options::recursive | fs::copy_options::copy_symlinks);
@@ -827,7 +829,7 @@ void stageMacBundle(const SettingsModel& settings, const QString& source, const 
     }
     const QString destination = macos + QLatin1Char('/') + settings.executableFileName();
     if (deployedTemplate) {
-        const QString templateExecutable = macos + QStringLiteral("/pyappexec");
+        const QString templateExecutable = macos + QLatin1Char('/') + QFileInfo(source).fileName();
         if (templateExecutable != destination && !QFile::rename(templateExecutable, destination)) {
             fail(QObject::tr("Unable to rename the deployed launcher."));
         }
@@ -857,8 +859,11 @@ void stageMacBundle(const SettingsModel& settings, const QString& source, const 
         if (deploy.isEmpty()) {
             fail(QObject::tr("macdeployqt or a deployed launcher template is required to create a portable bundle."));
         }
-        runDeployment(deploy, {bundle, QStringLiteral("-always-overwrite"), QStringLiteral("-no-strip")},
-                      QObject::tr("macOS dependency deployment"));
+        QStringList deployArguments{bundle, QStringLiteral("-always-overwrite"), QStringLiteral("-no-strip")};
+        if (settings.copyCliOnly) {
+            deployArguments << QStringLiteral("-no-plugins");
+        }
+        runDeployment(deploy, deployArguments, QObject::tr("macOS dependency deployment"));
     }
     const QString identity = qEnvironmentVariable("CODESIGN_IDENTITY", QStringLiteral("-"));
     if (!identity.isEmpty()) {
