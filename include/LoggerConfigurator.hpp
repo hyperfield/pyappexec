@@ -7,7 +7,7 @@ class LoggerConfigurator
 {
 public:
     explicit LoggerConfigurator(const SpecConfig& specConfig);
-    void apply() const;
+    void apply(bool forceConsole = false) const;
 
 private:
     const SpecConfig& specConfig_;

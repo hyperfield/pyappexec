@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <iostream>
 #include <unordered_map>
 #include <spdlog/sinks/dist_sink.h>
 #include <spdlog/sinks/null_sink.h>
@@ -20,31 +21,34 @@ void initialize()
     }
 }
 
-void configure(bool enableConsole, spdlog::level::level_enum level, const std::string& filePath)
+void configure(bool enableConsole, spdlog::level::level_enum level,
+               const std::string& filePath, bool forceConsole)
 {
     auto distSink = std::make_shared<spdlog::sinks::dist_sink_mt>();
 
-    if (enableConsole) {
+    const auto consoleLevel = forceConsole ? std::min(level, spdlog::level::info) : level;
+    if (enableConsole || forceConsole) {
         auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
         // For GUI/console output we don’t need the log level prefix.
         sink->set_pattern("[%H:%M:%S] %v");
+        sink->set_level(consoleLevel);
         distSink->add_sink(sink);
     }
 
     if (!filePath.empty()) {
-        std::error_code ec;
-        std::filesystem::path logPath(filePath);
-        std::filesystem::path dir = logPath.parent_path();
-        if (!dir.empty()) {
-            std::filesystem::create_directories(dir, ec);
+        try {
+            std::filesystem::path dir = std::filesystem::path(filePath).parent_path();
+            if (!dir.empty()) {
+                std::filesystem::create_directories(dir);
+            }
+            auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                filePath, 5 * 1024 * 1024, 3);
+            fileSink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
+            fileSink->set_level(level);
+            distSink->add_sink(fileSink);
+        } catch (const std::exception& error) {
+            std::cerr << "Unable to open PyAppExec log file: " << error.what() << '\n';
         }
-
-        auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            filePath,
-            5 * 1024 * 1024, // 5 MB per file
-            3);              // keep 3 files
-        fileSink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
-        distSink->add_sink(fileSink);
     }
 
     if (distSink->sinks().empty()) {
@@ -53,8 +57,8 @@ void configure(bool enableConsole, spdlog::level::level_enum level, const std::s
 
     auto logger = std::make_shared<spdlog::logger>("pyappexec", distSink);
     spdlog::set_default_logger(logger);
-    spdlog::set_level(level);
-    spdlog::flush_on(level);
+    spdlog::set_level(std::min(level, consoleLevel));
+    spdlog::flush_on(std::min(level, consoleLevel));
 }
 
 spdlog::level::level_enum levelFromString(const std::string& value)

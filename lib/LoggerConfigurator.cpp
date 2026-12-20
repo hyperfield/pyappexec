@@ -43,7 +43,7 @@ LoggerConfigurator::LoggerConfigurator(const SpecConfig& specConfig)
     : specConfig_(specConfig)
 {}
 
-void LoggerConfigurator::apply() const
+void LoggerConfigurator::apply(bool forceConsole) const
 {
     std::string mainSection = AppBootstrapper::getOSPrefix() + ":main";
     bool logConsole = AppBootstrapper::parseBool(
@@ -52,5 +52,5 @@ void LoggerConfigurator::apply() const
         specConfig_.get_value(mainSection, "log_level", false));
 
     const std::filesystem::path logFile = userLogDirectory() / "pyappexec.log";
-    Logger::configure(logConsole, level, logFile.string());
+    Logger::configure(logConsole, level, logFile.string(), forceConsole);
 }
