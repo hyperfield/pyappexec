@@ -4,6 +4,7 @@
 #include <QMainWindow>
 #include <QProcess>
 #include <QStringList>
+#include <QFile>
 
 class QLabel;
 class QPlainTextEdit;
@@ -20,9 +21,11 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(const QStringList& cliArguments,
                         const QString& stateFilePath,
+                        const QString& logFilePath,
                         const QString& appDisplayName,
                         bool autoSuppressAfterSuccess,
                         QWidget* parent = nullptr);
+    int result() const { return result_; }
 
 private slots:
     void handleStdOutput();
@@ -49,6 +52,8 @@ private:
     QProcess* process_ {nullptr};
     bool completedSuccessfully_ {false};
     bool autoSuppressAfterSuccess_ {false};
+    QFile logFile_;
+    int result_{1};
 };
 
 #endif

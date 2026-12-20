@@ -9,6 +9,13 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFile>
+#include <QDir>
+#include <QFileInfo>
+#include <QSaveFile>
+#ifndef _WIN32
+#include <signal.h>
+#include <unistd.h>
+#endif
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -45,6 +52,7 @@ QString terminalTitle()
 
 MainWindow::MainWindow(const QStringList& cliArguments,
                        const QString& stateFilePath,
+                       const QString& logFilePath,
                        const QString& appDisplayName,
                        bool autoSuppressAfterSuccess,
                        QWidget* parent) :
@@ -108,6 +116,15 @@ MainWindow::MainWindow(const QStringList& cliArguments,
 
     connect(closeButton_, &QPushButton::clicked, this, &QWidget::close);
 
+    logFile_.setFileName(logFilePath);
+    if (!logFile_.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        const QString stateDir = QFileInfo(stateFilePath_).absolutePath();
+        QDir().mkpath(stateDir);
+        logFile_.setFileName(QDir(stateDir).filePath(QStringLiteral(".pyappexec_gui.log")));
+        if (!logFile_.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            appendOutput(tr("Unable to open the GUI log file.\n"), true);
+        }
+    }
     startProcess();
 }
 
@@ -116,6 +133,9 @@ void MainWindow::startProcess()
 {
     process_ = new QProcess(this);
     process_->setProcessChannelMode(QProcess::SeparateChannels);
+#if defined(Q_OS_UNIX) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    process_->setChildProcessModifier([] { ::setpgid(0, 0); });
+#endif
 
     connect(process_, &QProcess::readyReadStandardOutput, this, &MainWindow::handleStdOutput);
     connect(process_, &QProcess::readyReadStandardError, this, &MainWindow::handleStdError);
@@ -147,7 +167,10 @@ void MainWindow::handleStdError()
 
 void MainWindow::handleProcessFinished(int exitCode, QProcess::ExitStatus status)
 {
+    handleStdOutput();
+    handleStdError();
     completedSuccessfully_ = (status == QProcess::NormalExit && exitCode == 0);
+    result_ = status == QProcess::NormalExit ? exitCode : 1;
     progressBar_->setRange(0, 1);
     progressBar_->setValue(completedSuccessfully_ ? 1 : 0);
     closeButton_->setEnabled(true);
@@ -168,8 +191,11 @@ void MainWindow::handleProcessFinished(int exitCode, QProcess::ExitStatus status
 }
 
 
-void MainWindow::handleProcessError(QProcess::ProcessError)
+void MainWindow::handleProcessError(QProcess::ProcessError error)
 {
+    if (error != QProcess::FailedToStart) {
+        return;
+    }
     progressBar_->setRange(0, 1);
     progressBar_->setValue(0);
     closeButton_->setEnabled(true);
@@ -191,6 +217,10 @@ void MainWindow::appendOutput(const QString& text, bool isError)
     if (isError) {
         payload = QStringLiteral("[stderr] ") + payload;
     }
+    if (logFile_.isOpen()) {
+        logFile_.write(payload.toUtf8());
+        logFile_.flush();
+    }
 
     terminalView_->moveCursor(QTextCursor::End);
     terminalView_->insertPlainText(payload);
@@ -204,22 +234,48 @@ void MainWindow::persistGuiPreference(bool suppress)
         return;
     }
 
-    QFile file(stateFilePath_);
     if (suppress) {
-        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        QDir().mkpath(QFileInfo(stateFilePath_).absolutePath());
+        QSaveFile file(stateFilePath_);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
             file.write("suppress_gui=1\n");
-            file.close();
+            if (!file.commit()) {
+                appendOutput(tr("Unable to save the GUI preference.\n"), true);
+            }
         }
     } else {
-        if (file.exists()) {
-            file.remove();
-        }
+        QFile::remove(stateFilePath_);
     }
 }
 
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (process_ && process_->state() != QProcess::NotRunning) {
+        if (QMessageBox::question(this, appDisplayName_,
+                tr("Stop the launcher and close this window?"),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            event->ignore();
+            return;
+        }
+#ifdef Q_OS_UNIX
+        const auto pid = static_cast<pid_t>(process_->processId());
+        if (pid > 0) {
+            ::kill(-pid, SIGTERM);
+        }
+#endif
+        process_->disconnect(this);
+        process_->terminate();
+        if (!process_->waitForFinished(3000)) {
+#ifdef Q_OS_UNIX
+            if (pid > 0) {
+                ::kill(-pid, SIGKILL);
+            }
+#endif
+            process_->kill();
+            process_->waitForFinished(3000);
+        }
+    }
     if (completedSuccessfully_) {
         persistGuiPreference(suppressCheckBox_->isChecked());
     }

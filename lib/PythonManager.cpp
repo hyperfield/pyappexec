@@ -1,236 +1,208 @@
 #include "PythonManager.hpp"
+#include "AppPaths.hpp"
 #include "Utils.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <cstring>
-#include <iostream>
-#include <filesystem>
-#include <iterator>
 #include <regex>
+#include <set>
 #include <sstream>
-#include <stdexcept>
-#include <vector>
-#include <unordered_set>
 #include <spdlog/spdlog.h>
 
+namespace fs = std::filesystem;
 
-std::string PythonManager::getPythonVersion()
+namespace {
+
+std::string trim(std::string value)
 {
-    if (cachedPythonVersion.empty()) {
-        resolvePythonCommand();
-    }
-
-    return cachedPythonVersion;
+    auto notSpace = [](unsigned char ch) { return !std::isspace(ch); };
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(), notSpace));
+    value.erase(std::find_if(value.rbegin(), value.rend(), notSpace).base(), value.end());
+    return value;
 }
 
+struct Interpreter {
+    std::string version;
+    fs::path executable;
+};
 
-std::string PythonManager::getResolvedPythonCommand()
+Interpreter probe(const fs::path& candidate)
 {
-    if (cachedPythonCommand.empty()) {
-        resolvePythonCommand();
+    const std::string output =
+        Utils::runPythonScriptFromResourceAndCaptureOutput("get_python_version.py", candidate);
+    std::istringstream lines(output);
+    std::string version;
+    std::string executable;
+    std::getline(lines, version);
+    std::getline(lines, executable);
+    version = trim(version);
+    executable = trim(executable);
+    if (!Utils::isVersionAtLeast(version, version)) {
+        throw std::runtime_error("Interpreter returned an invalid Python version.");
     }
-
-    return cachedPythonCommand;
+    auto resolved = Utils::findExecutable(executable);
+    return {version, resolved.empty() ? candidate : resolved};
 }
 
+} // namespace
 
-bool PythonManager::isPythonInstalled()
+void PythonManager::invalidate()
 {
-    try {
-        return !getPythonVersion().empty();
-    } catch (const std::exception&) {
-        return false;
-    }
+    attempted_ = false;
+    cachedPythonCommand_.clear();
+    cachedPythonVersion_.clear();
+    requiredVersion_.clear();
 }
 
-
-bool PythonManager::isPythonVersionAtLeast(const std::string& installed, const std::string& required)
+bool PythonManager::select(const std::string& required)
 {
-    std::istringstream installedStream(installed);
-    std::istringstream requiredStream(required);
-
-    int installedMajor = 0, installedMinor = 0, installedPatch = 0;
-    int requiredMajor = 0, requiredMinor = 0, requiredPatch = 0;
-
-    char dot;
-
-    installedStream >> installedMajor >> dot >> installedMinor;
-    if (!(installedStream >> installedPatch)) installedPatch = 0;
-
-    requiredStream >> requiredMajor >> dot >> requiredMinor;
-    if (!(requiredStream >> dot >> requiredPatch)) requiredPatch = 0;
-
-    if (installedMajor > requiredMajor) return true;
-    if (installedMajor < requiredMajor) return false;
-    
-    if (installedMinor > requiredMinor) return true;
-    if (installedMinor < requiredMinor) return false;
-
-    return installedPatch >= requiredPatch;
-}
-
-
-bool PythonManager::isPythonInstalledAndMeetsVersion(const std::string& requiredVersion) {
-    std::string installedVersion = getPythonVersion();
-    if (installedVersion.empty()) {
-        spdlog::warn("Python is NOT installed!");
-        return false;
+    if (attempted_ && requiredVersion_ == required) {
+        return !cachedPythonVersion_.empty() &&
+               (required.empty() || Utils::isVersionAtLeast(cachedPythonVersion_, required));
     }
-
-    installedVersion.erase(installedVersion.find_last_not_of(" \n\r\t") + 1);
-    if (isPythonVersionAtLeast(installedVersion, requiredVersion)) {
-        spdlog::info("Python {} is installed and meets the minimum requirement ({})",
-                     installedVersion, requiredVersion);
-        return true;
-    } else {
-        spdlog::error("Python version is too old! Installed: {}, required: >= {}",
-                      installedVersion, requiredVersion);
-        return false;
-    }
-}
-
-
-std::string PythonManager::resolvePythonCommand()
-{
-    if (!cachedPythonCommand.empty() && !cachedPythonVersion.empty()) {
-        return cachedPythonCommand;
-    }
-
-    std::vector<std::string> candidates;
-    std::unordered_set<std::string> seen;
-    const auto addCandidate = [&](std::string path) {
-        if (path.empty()) {
-            return;
-        }
-        std::replace(path.begin(), path.end(), '\\', '/');
-        if (seen.insert(path).second) {
-            candidates.emplace_back(std::move(path));
+    invalidate();
+    attempted_ = true;
+    requiredVersion_ = required;
+    std::vector<fs::path> candidates;
+    std::set<fs::path> seen;
+    const auto add = [&](const fs::path& candidate) {
+        auto path = Utils::findExecutable(AppPaths::toUtf8(candidate));
+        if (!path.empty() && seen.insert(path).second) {
+            candidates.push_back(std::move(path));
         }
     };
-
-    if (const char* overrideCmd = std::getenv("PYAPPEXEC_PYTHON")) {
-        if (overrideCmd[0] != '\0') {
-            addCandidate(overrideCmd);
-        }
-    }
-
-#if defined(__APPLE__)
-    const std::vector<std::string> macPaths = {
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
-    };
-    for (const auto& p : macPaths) {
-        addCandidate(p);
-    }
-#endif
 
 #ifdef _WIN32
-    const std::vector<std::string> defaultCandidates = {"py", "python3", "python"};
+    if (const wchar_t* overridePython = _wgetenv(L"PYAPPEXEC_PYTHON");
+        overridePython && *overridePython) {
+        add(fs::path(overridePython));
+    }
 #else
-    const std::vector<std::string> defaultCandidates = {"python3", "python"};
+    if (const char* overridePython = std::getenv("PYAPPEXEC_PYTHON");
+        overridePython && *overridePython) {
+        add(fs::path(overridePython));
+    }
 #endif
-    for (const auto& p : defaultCandidates) {
-        addCandidate(p);
+
+#ifdef __APPLE__
+    add("/opt/homebrew/bin/python3");
+    add("/usr/local/bin/python3");
+    add("/Library/Frameworks/Python.framework/Versions/Current/bin/python3");
+#endif
+
+    const auto paths = Utils::executableSearchDirectories();
+    for (const auto& directory : paths) {
+#ifdef _WIN32
+        add(directory / "py.exe");
+        add(directory / "python3.exe");
+        add(directory / "python.exe");
+#else
+        add(directory / "python3");
+        add(directory / "python");
+#endif
     }
 
+    // Some distributions install versioned interpreters alongside an older
+    // default python3. Include them as additional candidates.
+    const std::regex versionedPython(
 #ifdef _WIN32
-    namespace fs = std::filesystem;
-
-    const auto scanPythonDirPath = [&addCandidate](const fs::path& rootPath) {
+        R"(^python3\.[0-9]+\.exe$)", std::regex::icase
+#else
+        R"(^python3\.[0-9]+$)"
+#endif
+    );
+    for (const auto& directory : paths) {
         std::error_code ec;
-        if (!fs::exists(rootPath, ec) || !fs::is_directory(rootPath, ec)) {
-            return;
-        }
-        for (const auto& entry : fs::directory_iterator(rootPath, ec)) {
-            if (!entry.is_directory(ec)) {
-                continue;
-            }
-            const auto name = entry.path().filename().string();
-            if (name.rfind("Python", 0) == 0) { // starts with "Python"
-                addCandidate((entry.path() / "python.exe").string());
-                addCandidate((entry.path() / "python3.exe").string());
-                addCandidate((entry.path() / "python3.13.exe").string());
+        for (fs::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+            if (std::regex_match(AppPaths::toUtf8(it->path().filename()), versionedPython)) {
+                add(it->path());
             }
         }
-    };
-
-    const auto scanPythonDirsFromEnv = [&scanPythonDirPath](const char* rootEnv) {
-        if (!rootEnv || std::strlen(rootEnv) == 0) {
-            return;
-        }
-        scanPythonDirPath(fs::path(rootEnv));
-    };
-#endif
+    }
 
 #ifdef _WIN32
-    auto scanLocalBase = [&](const fs::path& base) {
-        if (base.empty()) {
-            return;
+    const auto scanPythonDirs = [&](const fs::path& directory) {
+        std::error_code ec;
+        for (fs::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_directory(ec) && it->path().filename().wstring().starts_with(L"Python")) {
+                add(it->path() / "python.exe");
+                add(it->path() / "python3.exe");
+            }
         }
-        // Microsoft Store shims live here when installed from the Store.
-        addCandidate((base / "Microsoft/WindowsApps/python3.13.exe").string());
-        addCandidate((base / "Microsoft/WindowsApps/python3.exe").string());
-        addCandidate((base / "Microsoft/WindowsApps/python.exe").string());
-        addCandidate((base / "Microsoft/WindowsApps/py.exe").string());
-        // Traditional installer under the user's profile.
-        scanPythonDirPath(base / "Programs/Python");
-        // Some Store layouts place the real python.exe under a package folder.
-        scanPythonDirPath(base / "Microsoft/WindowsApps");
     };
-
-    fs::path localBase;
-    if (const char* localAppData = std::getenv("LOCALAPPDATA")) {
-        localBase = fs::path(localAppData);
-    } else if (const char* userProfile = std::getenv("USERPROFILE")) {
-        localBase = fs::path(userProfile) / "AppData/Local";
+    if (const wchar_t* local = _wgetenv(L"LOCALAPPDATA"); local && *local) {
+        const fs::path base(local);
+        scanPythonDirs(base / "Programs" / "Python");
+        add(base / "Microsoft" / "WindowsApps" / "python3.exe");
+        add(base / "Microsoft" / "WindowsApps" / "python.exe");
     }
-    scanLocalBase(localBase);
-
-    scanPythonDirsFromEnv(std::getenv("ProgramFiles"));
-    scanPythonDirsFromEnv(std::getenv("ProgramFiles(x86)"));
+    for (const wchar_t* key : {L"ProgramFiles", L"ProgramFiles(x86)"}) {
+        if (const wchar_t* directory = _wgetenv(key); directory && *directory) {
+            scanPythonDirs(fs::path(directory));
+        }
+    }
 #endif
 
     for (const auto& candidate : candidates) {
         try {
-            std::string output = Utils::runPythonScriptFromResourceAndCaptureOutput("get_python_version.py", candidate);
-            std::istringstream stream(output);
-            std::string versionLine;
-            std::getline(stream, versionLine);
-            std::string executableLine;
-            std::getline(stream, executableLine);
-
-            cachedPythonVersion = trimVersionString(versionLine);
-            std::string resolvedPath = trimVersionString(executableLine);
-            cachedPythonCommand = resolvedPath.empty() ? candidate : resolvedPath;
-
-            if (cachedPythonCommand.empty()) {
-                cachedPythonCommand = candidate;
+            auto interpreter = probe(candidate);
+            if (required.empty() || Utils::isVersionAtLeast(interpreter.version, required)) {
+                cachedPythonVersion_ = std::move(interpreter.version);
+                cachedPythonCommand_ = std::move(interpreter.executable);
+                return true;
             }
-
-            return cachedPythonCommand;
-        } catch (const std::runtime_error& err) {
-            spdlog::debug("Python detection candidate '{}' failed: {}", candidate, err.what());
+            if (cachedPythonVersion_.empty() ||
+                Utils::isVersionAtLeast(interpreter.version, cachedPythonVersion_)) {
+                cachedPythonVersion_ = std::move(interpreter.version);
+                cachedPythonCommand_ = std::move(interpreter.executable);
+            }
+        } catch (const std::exception& error) {
+            spdlog::debug("Python detection candidate '{}' failed: {}",
+                          AppPaths::toUtf8(candidate), error.what());
         }
     }
-
-    std::ostringstream candidatesList;
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        candidatesList << (i == 0 ? "" : ", ") << candidates[i];
-    }
-    spdlog::error("Unable to locate a working Python interpreter. Tried: {}", candidatesList.str());
-    throw std::runtime_error("Unable to locate a working Python interpreter on PATH.");
+    return false;
 }
 
-
-std::string PythonManager::trimVersionString(const std::string& rawVersion)
+std::string PythonManager::probeVersion(const fs::path& path)
 {
-    std::string trimmed = rawVersion;
-    const auto notSpace = [](unsigned char ch) { return !std::isspace(ch); };
+    try {
+        return probe(path).version;
+    } catch (const std::exception& error) {
+        spdlog::debug("Python probe '{}' failed: {}", AppPaths::toUtf8(path), error.what());
+        return {};
+    }
+}
 
-    trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(), notSpace));
-    trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(), notSpace).base(), trimmed.end());
+std::string PythonManager::getPythonVersion()
+{
+    if (!attempted_) {
+        select({});
+    }
+    return cachedPythonVersion_;
+}
 
-    return trimmed;
+std::string PythonManager::getResolvedPythonCommand()
+{
+    if (!attempted_) {
+        select({});
+    }
+    return AppPaths::toUtf8(cachedPythonCommand_);
+}
+
+bool PythonManager::isPythonInstalled()
+{
+    return !getPythonVersion().empty();
+}
+
+bool PythonManager::isPythonVersionAtLeast(const std::string& installed,
+                                          const std::string& required)
+{
+    return Utils::isVersionAtLeast(installed, required);
+}
+
+bool PythonManager::isPythonInstalledAndMeetsVersion(const std::string& required)
+{
+    return select(required);
 }

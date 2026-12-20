@@ -4,20 +4,12 @@
 #include "CliParser.hpp"
 #include "ConfigLoader.hpp"
 #include "SpecConfig.hpp"
-#include "AppBootstrapper.hpp"
 
 class Launcher
 {
 public:
-    int run(const CliOptions& options,
-            SpecConfig& specConfig,
-            const ConfigLoader& loader,
-            int argc,
-            char** argv) const;
-
-private:
-    bool ensurePythonReady(AppBootstrapper& appBootstrapper) const;
-    int runCli(AppBootstrapper& appBootstrapper, bool detachAfterLaunch) const;
+    int run(const CliOptions& options, const SpecConfig& config,
+            const ConfigLoader& loader, int argc, char** argv) const;
 };
 
 #endif

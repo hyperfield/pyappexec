@@ -14,8 +14,9 @@ public:
     const std::filesystem::path& configPath() const { return configPath_; }
     std::filesystem::path guiPreferenceFile(const SpecConfig& specConfig) const;
     std::string determineAppDisplayName(const SpecConfig& specConfig) const;
-    std::filesystem::path resolveAppRelativePath(const std::filesystem::path& pythonAppDir,
-                                                 const std::string& entry) const;
+    static bool loadGuiPreference(const std::filesystem::path& file);
+    static void writeGuiPreference(const std::filesystem::path& file, bool suppress);
+    static std::filesystem::path executableDirectory(const char* argv0);
 
 private:
     std::filesystem::path resolveConfigPath(const std::optional<std::string>& overridePath) const;

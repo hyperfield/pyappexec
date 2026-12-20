@@ -1,142 +1,122 @@
 #include "ConfigLoader.hpp"
-#include "AppBootstrapper.hpp"
+#include "AppPaths.hpp"
+#include "Utils.hpp"
 
 #include <spdlog/spdlog.h>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
-#include <system_error>
 
-ConfigLoader::ConfigLoader(const CliOptions& options, const std::filesystem::path& binaryDir)
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+namespace fs = std::filesystem;
+
+ConfigLoader::ConfigLoader(const CliOptions& options, const fs::path& binaryDir)
     : options_(options), binaryDir_(binaryDir) {}
 
 SpecConfig ConfigLoader::load()
 {
     configPath_ = resolveConfigPath(options_.configOverride);
-    spdlog::info("Using configuration file: {}", configPath_.string());
-    return SpecConfig(configPath_.string());
+    spdlog::info("Using configuration file: {}", AppPaths::toUtf8(configPath_));
+    return SpecConfig(configPath_);
 }
 
-std::filesystem::path ConfigLoader::resolveConfigPath(const std::optional<std::string>& overridePath) const
+fs::path ConfigLoader::resolveConfigPath(const std::optional<std::string>& overridePath) const
 {
-    namespace fs = std::filesystem;
-
+    const fs::path invocationDir = fs::current_path();
     if (overridePath) {
-        fs::path explicitPath = fs::path(*overridePath);
-        if (!explicitPath.is_absolute()) {
-            explicitPath = fs::current_path() / explicitPath;
+        const auto path = AppPaths::resolve(*overridePath, invocationDir);
+        if (!fs::is_regular_file(path)) {
+            throw std::runtime_error("Specified config file not found: " + AppPaths::toUtf8(path));
         }
-        if (!fs::exists(explicitPath)) {
-            throw std::runtime_error("Specified config file not found: " + explicitPath.string());
-        }
-        return explicitPath;
+        return AppPaths::normalize(path);
     }
 
-    fs::path primary = fs::current_path() / "pyappexec.ini";
+    // A distributed launcher uses the config shipped alongside it. A launcher
+    // in a shared build/install directory can also be used from a project root.
+    if (!binaryDir_.empty() && fs::is_regular_file(binaryDir_ / "pyappexec.ini")) {
+        return AppPaths::normalize(binaryDir_ / "pyappexec.ini");
+    }
+#ifdef __APPLE__
+    const auto bundle = binaryDir_.parent_path().parent_path();
+    if (binaryDir_.filename() == "MacOS" && binaryDir_.parent_path().filename() == "Contents" &&
+        bundle.extension() == ".app" && fs::is_regular_file(bundle.parent_path() / "pyappexec.ini")) {
+        return AppPaths::normalize(bundle.parent_path() / "pyappexec.ini");
+    }
+#endif
+    if (fs::is_regular_file(invocationDir / "pyappexec.ini")) {
+        return AppPaths::normalize(invocationDir / "pyappexec.ini");
+    }
+    throw std::runtime_error("Unable to locate pyappexec.ini next to the launcher or in the current directory. "
+                             "Use --config to choose a file explicitly.");
+}
+
+fs::path ConfigLoader::executableDirectory(const char* argv0)
+{
     std::error_code ec;
-    if (fs::exists(primary, ec)) {
-        spdlog::info("Found pyappexec.ini at {}", primary.string());
-        return primary;
+#ifdef _WIN32
+    std::wstring buffer(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (size > 0 && size < buffer.size()) {
+        buffer.resize(size);
+        return fs::path(buffer).parent_path();
     }
-
-    throw std::runtime_error(
-        "Unable to locate pyappexec.ini in the current directory.\n"
-        "Pass --config /path/to/pyappexec.ini to specify the configuration explicitly.");
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string buffer(size, '\0');
+    if (size && _NSGetExecutablePath(buffer.data(), &size) == 0) {
+        return AppPaths::normalize(fs::path(buffer.c_str())).parent_path();
+    }
+#elif defined(__linux__)
+    auto path = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        return path.parent_path();
+    }
+#endif
+    auto executable = Utils::findExecutable(argv0 ? argv0 : "");
+    if (!executable.empty()) {
+        return AppPaths::normalize(executable).parent_path();
+    }
+    return fs::current_path();
 }
 
-namespace {
-
-std::filesystem::path resolveConfigRoot(const SpecConfig& specConfig,
-                                        const std::filesystem::path& configDir)
+fs::path ConfigLoader::guiPreferenceFile(const SpecConfig& config) const
 {
-    std::string mainSection = AppBootstrapper::getOSPrefix() + ":main";
-    std::string appId = specConfig.get_value(mainSection, "app_id", false);
-    if (appId.empty()) {
-        appId = "pyappexec";
-    }
-
-    std::string configRootValue = specConfig.get_value(mainSection, "config_root", false);
-    if (!configRootValue.empty()) {
-        std::filesystem::path candidate(configRootValue);
-        if (!candidate.is_absolute()) {
-            candidate = configDir / candidate;
-        }
-        std::error_code ec;
-        auto normalized = std::filesystem::weakly_canonical(candidate, ec);
-        return ec ? candidate.lexically_normal() : normalized;
-    }
-
-    return AppBootstrapper::defaultConfigRoot(appId);
+    return AppPaths::guiPreference(AppPaths::stateFromConfig(config));
 }
 
-} // namespace
-
-std::filesystem::path ConfigLoader::guiPreferenceFile(const SpecConfig& specConfig) const
+std::string ConfigLoader::determineAppDisplayName(const SpecConfig& config) const
 {
-    const std::filesystem::path configDir = configPath_.parent_path();
-    std::filesystem::path root = resolveConfigRoot(specConfig, configDir);
-    if (root.empty()) {
-        return configDir / ".pyappexec_gui_pref";
-    }
-    return root / ".pyappexec_gui_pref";
-}
-
-std::string ConfigLoader::determineAppDisplayName(const SpecConfig& specConfig) const
-{
-    std::string mainSection = AppBootstrapper::getOSPrefix() + ":main";
-    std::string appNameValue = specConfig.get_value(mainSection, "app_name", false);
-    std::string appDirValue = specConfig.get_value(mainSection, "python_app_dir", false);
-    std::filesystem::path baseDir = configPath_.parent_path();
-
-    auto trim = [](std::string s) {
-        auto notSpace = [](unsigned char ch) { return !std::isspace(ch); };
-        s.erase(s.begin(), std::find_if(s.begin(), s.end(), notSpace));
-        s.erase(std::find_if(s.rbegin(), s.rend(), notSpace).base(), s.end());
-        return s;
-    };
-
-    if (!appNameValue.empty()) {
-        appNameValue = trim(appNameValue);
-        if (!appNameValue.empty()) {
-            return appNameValue;
-        }
-    }
-
-    auto fallbackName = [&]() {
-        std::string name = baseDir.filename().string();
-        if (name.empty()) {
-            name = baseDir.parent_path().filename().string();
-        }
-        if (name.empty()) {
-            name = "PyAppExec";
-        }
+    const std::string name = config.get_value(AppPaths::osPrefix() + ":main", "app_name");
+    if (!name.empty()) {
         return name;
-    };
-
-    if (!appDirValue.empty()) {
-        std::filesystem::path resolved(appDirValue);
-        if (resolved.is_relative()) {
-            resolved = baseDir / resolved;
-        }
-        std::string candidate = resolved.filename().string();
-        if (!candidate.empty() && candidate != "." && candidate != "..") {
-            return candidate;
-        }
     }
-
-    return fallbackName();
+    const auto appDir = AppPaths::normalize(AppPaths::stateFromConfig(config).appDir);
+    return appDir.filename().empty() ? "PyAppExec" : AppPaths::toUtf8(appDir.filename());
 }
 
-std::filesystem::path ConfigLoader::resolveAppRelativePath(const std::filesystem::path& pythonAppDir,
-                                                           const std::string& entry) const
+bool ConfigLoader::loadGuiPreference(const fs::path& file)
 {
-    if (entry.empty()) {
-        return {};
-    }
+    std::ifstream input(file);
+    std::string value;
+    std::getline(input, value);
+    return value == "suppress_gui=1" || value == "suppress_gui=true" || value == "1";
+}
 
-    std::filesystem::path path(entry);
-    if (path.is_absolute()) {
-        return path;
+void ConfigLoader::writeGuiPreference(const fs::path& file, bool suppress)
+{
+    try {
+        if (suppress) {
+            Utils::atomicWrite(file, "suppress_gui=1\n");
+        } else {
+            fs::remove(file);
+        }
+    } catch (const std::exception& error) {
+        spdlog::warn("Unable to save GUI preference: {}", error.what());
     }
-
-    return pythonAppDir / path;
 }

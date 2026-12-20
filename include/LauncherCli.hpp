@@ -1,17 +1,15 @@
 #ifndef LAUNCHERCLI_HPP
 #define LAUNCHERCLI_HPP
 
-#include "SpecConfig.hpp"
+#include "CliParser.hpp"
 #include "ConfigLoader.hpp"
-#include "AppBootstrapper.hpp"
+#include "SpecConfig.hpp"
 
 class LauncherCli
 {
 public:
-    int run(SpecConfig& specConfig, const ConfigLoader& loader) const;
-
-private:
-    bool ensurePythonReady(AppBootstrapper& appBootstrapper) const;
+    static void prepareEnvironment();
+    int run(const CliOptions& options, const SpecConfig& config, const ConfigLoader& loader) const;
 };
 
 #endif

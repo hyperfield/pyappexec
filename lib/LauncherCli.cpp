@@ -1,96 +1,66 @@
 #include "LauncherCli.hpp"
-
 #include "AppBootstrapper.hpp"
 #include "AppMetadata.hpp"
-
-#include <array>
+#include "AppPaths.hpp"
+#include "Utils.hpp"
+#include <cstdlib>
+#include <iostream>
 #include <spdlog/spdlog.h>
 
-namespace {
-
-void ensureMacDefaultPathsInEnv()
+void LauncherCli::prepareEnvironment()
 {
 #ifdef __APPLE__
-    std::string shellPath;
-    if (FILE* pipe = popen("/bin/bash -lc 'echo -n $PATH'", "r")) {
-        char buffer[512];
-        while (size_t n = fread(buffer, 1, sizeof(buffer), pipe)) {
-            shellPath.append(buffer, n);
+    // Finder launches with a minimal PATH. Preserve the caller's environment,
+    // adding conventional locations for package-manager installations.
+    const char* existing = std::getenv("PATH");
+    std::string path = existing ? existing : "";
+    for (const char* directory : {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}) {
+        if (path.find(directory) == std::string::npos) {
+            if (!path.empty()) {
+                path += ':';
+            }
+            path += directory;
         }
-        pclose(pipe);
-    }
-
-    const char* pathEnv = std::getenv("PATH");
-    std::string path = pathEnv ? pathEnv : "";
-    if (!shellPath.empty()) {
-        setenv("PATH", shellPath.c_str(), 1);
-        return;
-    }
-
-    auto hasPath = [&](const std::string& p) { return path.find(p) != std::string::npos; };
-    if (!hasPath("/opt/homebrew/bin")) {
-        if (!path.empty() && path.back() != ':') path += ":";
-        path += "/opt/homebrew/bin";
-    }
-    if (!hasPath("/usr/local/bin")) {
-        if (!path.empty() && path.back() != ':') path += ":";
-        path += "/usr/local/bin";
     }
     setenv("PATH", path.c_str(), 1);
 #endif
 }
 
-} // namespace
-
-bool LauncherCli::ensurePythonReady(AppBootstrapper& appBootstrapper) const
+int LauncherCli::run(const CliOptions& options, const SpecConfig& config, const ConfigLoader& loader) const
 {
-    PythonSetupStatus::Status pythonStatus = appBootstrapper.getPythonSetupStatus();
-
-    if (pythonStatus == PythonSetupStatus::Status::SUCCESS) {
-        return true;
+    prepareEnvironment();
+    const auto state = AppPaths::stateFromConfig(config);
+    const auto preference = loader.guiPreferenceFile(config);
+    if (options.resetGuiPreference) {
+        ConfigLoader::writeGuiPreference(preference, false);
+    }
+    if (options.resetVirtualEnv) {
+        AppPaths::StateLocks locks(state);
+        AppPaths::resetVenv(state);
+        ConfigLoader::writeGuiPreference(preference, false);
+        spdlog::info("Managed virtual environment reset: {}", AppPaths::toUtf8(state.venv));
+        return 0;
     }
 
-    if (!appBootstrapper.tryInstallPythonFromCommonPackageManagers()) {
-        return false;
+    const std::string section = AppPaths::osPrefix() + ":main";
+    std::string hide = config.get_value(section, "GUI_CLI_HIDE_AFTER_SUCCESS");
+    if (hide.empty()) {
+        hide = config.get_value(section, "GUI_HIDE_AFTER_SUCCESS");
     }
+    const bool autoSuppress = AppBootstrapper::parseBool(hide, false);
+    const bool detach = options.forceCli && !options.guiWorker && autoSuppress;
 
-    if (appBootstrapper.getPythonSetupStatus() != PythonSetupStatus::Status::SUCCESS) {
-        spdlog::error("Python installation/update did not succeed.");
-        return false;
-    }
-
-    return true;
-}
-
-int LauncherCli::run(SpecConfig& specConfig, const ConfigLoader& loader) const
-{
-#ifdef __APPLE__
-    ensureMacDefaultPathsInEnv();
-#endif
-    AppBootstrapper appBootstrapper(specConfig);
-    const std::string mainSection = AppBootstrapper::getOSPrefix() + ":main";
-    std::string hidePref = specConfig.get_value(mainSection, "GUI_CLI_HIDE_AFTER_SUCCESS", false);
-    if (hidePref.empty()) {
-        hidePref = specConfig.get_value(mainSection, "GUI_HIDE_AFTER_SUCCESS", false); // backward compatibility
-    }
-    const bool detachAfterLaunch = AppBootstrapper::parseBool(hidePref, false);
-
-    if (!ensurePythonReady(appBootstrapper)) {
-        return 1;
-    }
-
-    const std::array<std::function<bool()>, 4> steps = {
-        [&] { return appBootstrapper.downloadRequirements(); },
-        [&] { return appBootstrapper.installRequirements(); },
-        [&] { return appBootstrapper.setupVirtualEnv(); },
-        [&] { return appBootstrapper.installPythonDependencies(); }
-    };
-
-    for (const auto& step : steps) {
-        if (!step()) {
-            return 1;
+    try {
+        AppBootstrapper bootstrapper(config);
+        const int result = bootstrapper.run(options.forwardedArgs, options.guiWorker, detach);
+        if (result != 0) {
+            ConfigLoader::writeGuiPreference(preference, false);
+        } else if (!options.guiWorker && autoSuppress && !options.resetGuiPreference) {
+            ConfigLoader::writeGuiPreference(preference, true);
         }
+        return result;
+    } catch (...) {
+        ConfigLoader::writeGuiPreference(preference, false);
+        throw;
     }
-
-    return appBootstrapper.launchPythonApp(detachAfterLaunch) ? 0 : 1;
 }

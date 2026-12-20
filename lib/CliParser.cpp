@@ -1,73 +1,88 @@
 #include "CliParser.hpp"
+#include "AppMetadata.hpp"
+#include "AppPaths.hpp"
 
-#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
-#include "AppMetadata.hpp"
+#include <string_view>
 
-CliParser::CliParser(int argc, char** argv) : argc_(argc), argv_(argv) {}
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+CliParser::CliParser(int argc, char** argv)
+{
+#ifdef _WIN32
+    int count = 0;
+    wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (arguments) {
+        for (int i = 0; i < count; ++i) {
+            arguments_.push_back(AppPaths::toUtf8(std::filesystem::path(arguments[i])));
+        }
+        LocalFree(arguments);
+        return;
+    }
+#endif
+    for (int i = 0; i < argc; ++i) {
+        arguments_.emplace_back(argv[i]);
+    }
+}
 
 CliOptions CliParser::parse() const
 {
     CliOptions options;
-    options.forwardedArgs.reserve(argc_ > 1 ? argc_ - 1 : 0);
-
-    for (int i = 1; i < argc_; ++i) {
-        std::string_view arg(argv_[i]);
+    for (std::size_t i = 1; i < arguments_.size(); ++i) {
+        std::string_view arg(arguments_[i]);
+        if (arg == "--") {
+            for (++i; i < arguments_.size(); ++i) {
+                options.forwardedArgs.push_back(arguments_[i]);
+            }
+            break;
+        }
         if (arg == "--no-gui") {
             options.forceCli = true;
-            continue;
-        }
-        if (arg == "--help" || arg == "-h") {
-            exitWithHelp();
-        }
-        if (arg == "--version" || arg == "-v") {
+        } else if (arg == "--help" || arg == "-h") {
+            options.showHelp = true;
+        } else if (arg == "--version" || arg == "-v") {
             options.showVersion = true;
-            continue;
-        }
-        if (arg == "--reset-gui") {
+        } else if (arg == "--reset-gui") {
             options.resetGuiPreference = true;
-            continue;
-        }
-        if (arg.rfind("--config", 0) == 0) {
-            std::string value;
-            if (arg == "--config") {
-                if (i + 1 >= argc_) {
-                    throw std::runtime_error("--config requires a path argument.");
-                }
-                value = argv_[++i];
-            } else {
-                auto pos = arg.find('=');
-                if (pos == std::string_view::npos || pos + 1 == arg.size()) {
-                    throw std::runtime_error("Use --config /path/to/pyappexec.ini or --config=/path/to/pyappexec.ini");
-                }
-                value = std::string(arg.substr(pos + 1));
+        } else if (arg == "--reset-venv") {
+            options.resetVirtualEnv = true;
+            options.forceCli = true;
+        } else if (arg == "--gui-worker") {
+            options.guiWorker = true;
+            options.forceCli = true;
+        } else if (arg == "--config") {
+            if (i + 1 >= arguments_.size() || arguments_[i + 1].starts_with("--") ||
+                arguments_[i + 1].empty()) {
+                throw std::runtime_error("--config requires a path argument.");
             }
-            options.configOverride = value;
-            continue;
+            options.configOverride = arguments_[++i];
+        } else if (arg.starts_with("--config=")) {
+            if (arg.size() == 9) {
+                throw std::runtime_error("--config requires a path argument.");
+            }
+            options.configOverride = std::string(arg.substr(9));
+        } else {
+            options.forwardedArgs.emplace_back(arg);
         }
-        options.forwardedArgs.emplace_back(argv_[i]);
     }
-
     return options;
 }
 
 void CliParser::printHelp() const
 {
     std::cout << "PyAppExec - Cross-platform Python bootstrapper\n"
-              << "Usage: " << argv_[0] << " [options]\n\n"
+              << "Usage: " << (arguments_.empty() ? "pyappexec" : arguments_[0])
+              << " [options] [-- application arguments]\n\n"
               << "Options:\n"
               << "  --config <path>     Use a specific pyappexec.ini\n"
-              << "  --reset-gui         Clear the saved \"hide GUI\" preference for this app\n"
+              << "  --no-gui            Run in CLI mode\n"
+              << "  --reset-gui         Clear the saved hide-GUI preference\n"
+              << "  --reset-venv        Remove the configured managed virtual environment and exit\n"
               << "  --version, -v       Show version and exit\n"
-              << "  --help              Show this message and exit\n\n"
-              << "PyAppExec prepares Python interpreters, virtual environments, and external tools\n"
-                 "so end users can run your packaged application without manual setup.\n"
-                 "Project: https://github.com/quicknode-labs/PyAppExec\n";
-}
-
-void CliParser::exitWithHelp() const
-{
-    printHelp();
-    std::exit(0);
+              << "  --help, -h          Show this message and exit\n\n"
+              << "Project: " << AppMetadata::kGithub << '\n';
 }

@@ -31,6 +31,7 @@ set(PYAPPEXEC_VERSION_STRING "${PYAPPEXEC_APP_VERSION}")
 project(pyappexec VERSION ${PYAPPEXEC_APP_VERSION} LANGUAGES C CXX)
 
 option(BUILD_LAUNCHER "Build the PyAppExec launcher" ON)
+option(BUILD_GUI_LAUNCHER "Build the Qt GUI launcher alongside the CLI" ON)
 option(BUILD_INSTALLER "Build the PyAppExec installer" ON)
 
 if(POLICY CMP0167)
@@ -101,8 +102,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile_commands.json fo
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
+if((BUILD_LAUNCHER AND BUILD_GUI_LAUNCHER) OR BUILD_INSTALLER)
+    set(CMAKE_AUTOMOC ON)
+    set(CMAKE_AUTORCC ON)
+endif()
 
 if(WIN32)
     add_compile_definitions(_WIN32_WINNT=0x0601)
@@ -128,7 +131,24 @@ function(set_common_runtime_output target_name)
     endif()
 endfunction()
 
-if(BUILD_LAUNCHER OR BUILD_INSTALLER)
+function(copy_windows_platform_plugin target_name)
+    if(NOT WIN32)
+        return()
+    endif()
+    if(TARGET Qt6::QWindowsIntegrationPlugin)
+        set(_plugin "$<TARGET_FILE:Qt6::QWindowsIntegrationPlugin>")
+    elseif(EXISTS "${_PYAPPEXEC_QT6_PLUGINS_DIR}/platforms/qwindows.dll")
+        set(_plugin "${_PYAPPEXEC_QT6_PLUGINS_DIR}/platforms/qwindows.dll")
+    else()
+        return()
+    endif()
+    add_custom_command(TARGET ${target_name} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target_name}>/platforms"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_plugin}"
+            "$<TARGET_FILE_DIR:${target_name}>/platforms/qwindows.dll")
+endfunction()
+
+if((BUILD_LAUNCHER AND BUILD_GUI_LAUNCHER) OR BUILD_INSTALLER)
     set(QT_MIN_VERSION 6.0)
     find_package(Qt6 ${QT_MIN_VERSION} COMPONENTS Widgets QUIET)
     if(NOT Qt6_FOUND)
@@ -138,9 +158,28 @@ if(BUILD_LAUNCHER OR BUILD_INSTALLER)
     endif()
 endif()
 
+if(BUILD_LAUNCHER OR BUILD_INSTALLER)
+    add_library(pyappexec_config STATIC
+        lib/INIReader.cpp
+        lib/SpecConfig.cpp
+        lib/AppPaths.cpp
+    )
+    target_include_directories(pyappexec_config PUBLIC include)
+    set_target_properties(pyappexec_config PROPERTIES AUTOMOC OFF AUTORCC OFF)
+endif()
+
 if(BUILD_LAUNCHER)
     find_package(Boost REQUIRED COMPONENTS filesystem)
     find_package(spdlog CONFIG REQUIRED)
+    find_package(CURL REQUIRED)
+    find_package(LibArchive REQUIRED)
+    if(NOT TARGET LibArchive::LibArchive)
+        add_library(LibArchive::LibArchive UNKNOWN IMPORTED)
+        set_target_properties(LibArchive::LibArchive PROPERTIES
+            IMPORTED_LOCATION "${LibArchive_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${LibArchive_INCLUDE_DIRS}")
+    endif()
+    find_package(Threads REQUIRED)
 
     if(NOT PKG_CONFIG_EXECUTABLE)
         set(_PYAPPEXEC_PKGCONF_HINTS)
@@ -190,18 +229,29 @@ if(BUILD_LAUNCHER)
         lib/CliParser.cpp
         lib/ConfigLoader.cpp
         lib/LoggerConfigurator.cpp
-        lib/INIReader.cpp
         lib/AppBootstrapper.cpp
+        lib/Archive.cpp
+        lib/LauncherCli.cpp
         lib/PythonManager.cpp
-        lib/SpecConfig.cpp
         lib/Utils.cpp
         lib/Logger.cpp
         ${_PYAPPEXEC_RESOURCE_SOURCE}
     )
 
+    add_library(pyappexec_core STATIC ${SOURCES})
+    target_include_directories(pyappexec_core PUBLIC include)
+    set_target_properties(pyappexec_core PROPERTIES AUTOMOC OFF AUTORCC OFF)
+    target_link_libraries(pyappexec_core PUBLIC
+        pyappexec_config PkgConfig::GIO Boost::boost Boost::filesystem
+        spdlog::spdlog CURL::libcurl LibArchive::LibArchive Threads::Threads)
+    if(WIN32)
+        target_link_libraries(pyappexec_core PUBLIC shell32)
+    endif()
+
+    set(LAUNCHER_ICON "")
     if(WIN32)
         configure_file(${CMAKE_SOURCE_DIR}/resources/win/appicon.rc.in ${CMAKE_BINARY_DIR}/appicon.rc @ONLY)
-        list(APPEND SOURCES ${CMAKE_BINARY_DIR}/appicon.rc)
+        set(LAUNCHER_ICON ${CMAKE_BINARY_DIR}/appicon.rc)
     endif()
 
     set(PYAPPEXEC_GUI_SOURCES
@@ -211,62 +261,26 @@ if(BUILD_LAUNCHER)
         gui/GuiRunner.cpp
         include/gui/MainWindow.hpp
         resources/qt_resources.qrc
-        ${SOURCES}
+        ${LAUNCHER_ICON}
     )
 
     set(PYAPPEXEC_CLI_SOURCES
         main_cli.cpp
-        lib/LauncherCli.cpp
-        ${SOURCES}
+        ${LAUNCHER_ICON}
     )
-
-    add_executable(pyappexec ${PYAPPEXEC_GUI_SOURCES})
-    set_common_runtime_output(pyappexec)
 
     add_executable(pyappexec_cli ${PYAPPEXEC_CLI_SOURCES})
     set_common_runtime_output(pyappexec_cli)
+    target_link_libraries(pyappexec_cli PRIVATE pyappexec_core)
+    set_target_properties(pyappexec_cli PROPERTIES AUTOMOC OFF AUTORCC OFF)
 
-    if(WIN32)
-        set_target_properties(pyappexec PROPERTIES WIN32_EXECUTABLE TRUE)
-    endif()
-
-    target_include_directories(pyappexec
-        PRIVATE
-            include
-    )
-
-    target_include_directories(pyappexec_cli
-        PRIVATE
-            include
-    )
-
-    target_link_libraries(pyappexec
-        PRIVATE
-            PkgConfig::GIO
-            Qt6::Widgets
-            Boost::boost
-            Boost::filesystem
-            spdlog::spdlog
-    )
-
-    target_link_libraries(pyappexec_cli
-        PRIVATE
-            PkgConfig::GIO
-            Boost::boost
-            Boost::filesystem
-            spdlog::spdlog
-    )
-
-    if(WIN32 AND _PYAPPEXEC_QT6_PLUGINS_DIR)
-        set(_PYAPPEXEC_QT_PLUGIN_PLATFORM "${_PYAPPEXEC_QT6_PLUGINS_DIR}/platforms/qwindows.dll")
-        if(EXISTS "${_PYAPPEXEC_QT_PLUGIN_PLATFORM}")
-            add_custom_command(TARGET pyappexec POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:pyappexec>/platforms"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_PYAPPEXEC_QT_PLUGIN_PLATFORM}" "$<TARGET_FILE_DIR:pyappexec>/platforms/qwindows.dll"
-                COMMENT "Copying Qt platform plugin (qwindows.dll) next to the executable"
-            )
-        else()
-            message(WARNING "Qt platform plugin not found at ${_PYAPPEXEC_QT_PLUGIN_PLATFORM}; GUI build may fail to run.")
+    if(BUILD_GUI_LAUNCHER)
+        add_executable(pyappexec ${PYAPPEXEC_GUI_SOURCES})
+        set_common_runtime_output(pyappexec)
+        target_link_libraries(pyappexec PRIVATE pyappexec_core Qt6::Widgets)
+        if(WIN32)
+            set_target_properties(pyappexec PROPERTIES WIN32_EXECUTABLE TRUE)
+            copy_windows_platform_plugin(pyappexec)
         endif()
     endif()
 endif()

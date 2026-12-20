@@ -1,412 +1,679 @@
 #include "Utils.hpp"
-#include <array>
-#include <cstdlib>
-#if defined(__has_include)
-#  if __has_include(<boost/process/v1.hpp>)
-#    define PYAPPEXEC_USE_BOOST_PROCESS_V1 1
-#  endif
+#include "AppPaths.hpp"
+
+#if __has_include(<boost/process/v1.hpp>)
+#include <boost/process/v1.hpp>
+namespace bp = boost::process::v1;
+#else
+#include <boost/process.hpp>
+namespace bp = boost::process;
 #endif
 
-#ifdef PYAPPEXEC_USE_BOOST_PROCESS_V1
-#  define BOOST_PROCESS_VERSION 1
-#  include <boost/process/v1.hpp>
-#else
-#  include <boost/process.hpp>
-#endif
-#if defined(_WIN32)
-#  include <boost/process/v1/detail/handler_base.hpp>
-#endif
-// cppcheck-suppress missingIncludeSystem
-#include <filesystem>
-// cppcheck-suppress missingIncludeSystem
+#include <curl/curl.h>
 #include <gio/gio.h>
-#include <memory>
 #include "resources.h"
-#include <regex>
-#include <sstream>
-#include <string>
-#include <iostream>
-#include <fstream>
-// cppcheck-suppress missingIncludeSystem
-#include <vector>
-// cppcheck-suppress missingIncludeSystem
 #include <spdlog/spdlog.h>
 
-#ifdef _WIN32
-    #ifndef _WIN32_WINNT
-        #define _WIN32_WINNT 0x0601
-    #endif
-    // cppcheck-suppress missingIncludeSystem
-    #include <windows.h>
-    #include <urlmon.h>
-    #include <wininet.h>
-    #pragma comment(lib, "urlmon.lib")
-    #pragma comment(lib, "wininet.lib")
-#endif
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
 
 #ifdef _WIN32
-#define POPEN _popen
-#define PCLOSE _pclose
+#include <windows.h>
 #else
-#define POPEN popen
-#define PCLOSE pclose
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
-#ifdef PYAPPEXEC_USE_BOOST_PROCESS_V1
-namespace bp = boost::process::v1;
-#else
-namespace bp = boost::process;
-#endif
-#undef PYAPPEXEC_USE_BOOST_PROCESS_V1
 
-#if defined(_WIN32)
-struct HideConsole : bp::detail::handler_base {
+namespace {
+
+#ifdef _WIN32
+using ProcessString = std::wstring;
+using ProcessEnvironment = bp::wenvironment;
+
+ProcessString processString(const std::string& value)
+{
+    return AppPaths::fromUtf8(value).wstring();
+}
+
+ProcessEnvironment inheritedEnvironment()
+{
+    return boost::this_process::wenvironment();
+}
+
+std::wstring quoteWindowsArgument(const std::wstring& value)
+{
+    std::wstring result = L"\"";
+    std::size_t slashes = 0;
+    for (wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++slashes;
+            continue;
+        }
+        if (ch == L'"') {
+            result.append(slashes * 2 + 1, L'\\');
+        } else {
+            result.append(slashes, L'\\');
+        }
+        slashes = 0;
+        result.push_back(ch);
+    }
+    result.append(slashes * 2, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+
+// Boost.Process v1's Windows argument builder does not preserve empty
+// arguments or all backslash/quote combinations. Supply the CRT-compatible
+// command line while retaining Boost's process and pipe management.
+struct ProcessOptions : bp::detail::handler_base {
+    std::wstring commandLine;
+    bool hide;
+    bool detached;
+    ProcessOptions(const ProcessString& program, const std::vector<ProcessString>& args,
+                   bool hideConsole = true, bool detach = false)
+        : commandLine(quoteWindowsArgument(program)), hide(hideConsole), detached(detach)
+    {
+        if (_wcsicmp(fs::path(program).filename().c_str(), L"cmd.exe") == 0 &&
+            args.size() == 4 && args[0] == L"/d" && args[1] == L"/s" && args[2] == L"/c") {
+            commandLine += L" /d /s /c \"" + args[3] + L"\"";
+        } else {
+            for (const auto& arg : args) {
+                commandLine += L" " + quoteWindowsArgument(arg);
+            }
+        }
+    }
     template <typename Executor>
-    void on_setup(Executor& exec) const {
-        exec.creation_flags |= CREATE_NO_WINDOW;
-        exec.startup_info.dwFlags |= STARTF_USESHOWWINDOW;
-        exec.startup_info.wShowWindow = SW_HIDE;
+    void on_setup(Executor& exec) const
+    {
+        exec.cmd_line = commandLine.c_str();
+        if (hide) {
+            exec.creation_flags |= CREATE_NO_WINDOW;
+        }
+        if (detached) {
+            exec.creation_flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        }
     }
 };
-#  define BP_WIN_HIDE_ARGS , HideConsole{}
 #else
-#  define BP_WIN_HIDE_ARGS
+using ProcessString = std::string;
+using ProcessEnvironment = bp::environment;
+
+ProcessString processString(const std::string& value)
+{
+    return value;
+}
+
+ProcessEnvironment inheritedEnvironment()
+{
+    return boost::this_process::environment();
+}
+
+struct ProcessOptions : bp::detail::api::handler_base_ext {
+    ProcessOptions(const ProcessString&, const std::vector<ProcessString>&, bool = true, bool = false) {}
+};
 #endif
 
-
-std::string Utils::runPythonScriptFromResourceAndCaptureOutput(const std::string& script_name, const std::string& python_cmd)
+std::vector<ProcessString> processArguments(const std::vector<std::string>& args)
 {
-    std::vector<char> script = extractResource(script_name);
-    if (script.empty()) {
-        throw std::runtime_error("Failed to load embedded Python script: " + script_name);
+    std::vector<ProcessString> result;
+    result.reserve(args.size());
+    for (const auto& arg : args) {
+        result.push_back(processString(arg));
     }
-
-    bp::ipstream outStream;
-    bp::opstream inStream;
-
-    bp::child process(
-        python_cmd,
-        bp::std_out > outStream,
-        bp::std_in < inStream,
-        bp::std_err > bp::null
-        BP_WIN_HIDE_ARGS
-    );
-
-    inStream.write(script.data(), script.size());
-    inStream.flush();
-    inStream.pipe().close();
-
-    std::ostringstream output;
-    std::string line;
-    while (std::getline(outStream, line)) {
-        output << line << '\n';
-    }
-
-    process.wait();
-    if (process.exit_code() != 0) {
-        throw std::runtime_error("Python script execution failed with exit code: " + std::to_string(process.exit_code()));
-    }
-
-    return output.str();
+    return result;
 }
 
-
-std::vector<char> Utils::extractResource(const std::string& resource_name)
+ProcessEnvironment processEnvironment(const Utils::Environment& overrides)
 {
-    extern GResource *resources_get_resource(void);
-    resources_get_resource();
-
-    std::string resource_path = "/net/quicknode/pyappexec/scripts/" + resource_name;
-    GBytes* resource_bytes = g_resources_lookup_data(resource_path.c_str(), G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
-
-    if (!resource_bytes) return {};
-
-    gsize size;
-    const char* data = (const char*) g_bytes_get_data(resource_bytes, &size);
-
-    std::vector<char> binary_data(data, data + size);
-    g_bytes_unref(resource_bytes);
-
-    return binary_data;
-}
-
-
-bool Utils::ensureDirExists(const std::string& directoryPath)
-{
-    if (!fs::exists(directoryPath)) {
-        return fs::create_directories(directoryPath);
+    auto environment = inheritedEnvironment();
+    for (const auto& [key, value] : overrides) {
+        environment[processString(key)] = processString(value);
     }
-
-    return true; 
+    return environment;
 }
 
-
-bool Utils::fileExists(const std::string& fullPath)
+fs::path findFile(fs::path candidate)
 {
-    return fs::exists(fullPath);
+    std::error_code ec;
+#ifdef _WIN32
+    if (!fs::is_regular_file(candidate, ec) && !candidate.has_extension()) {
+        candidate += ".exe";
+    }
+#endif
+    if (!fs::is_regular_file(candidate, ec)) {
+        return {};
+    }
+#ifndef _WIN32
+    if (::access(candidate.c_str(), X_OK) != 0) {
+        return {};
+    }
+#endif
+    return fs::absolute(candidate).lexically_normal();
 }
 
-
-std::string Utils::getTempPath()
+std::string pathEnvironment()
 {
 #ifdef _WIN32
-    char* temp_path = std::getenv("TEMP");
-    return temp_path ? std::string(temp_path) + "\\" : "C:\\Windows\\Temp\\";
+    const wchar_t* path = _wgetenv(L"PATH");
+    return path ? AppPaths::toUtf8(fs::path(path)) : std::string{};
 #else
-    return "/tmp/";
+    const char* path = std::getenv("PATH");
+    return path ? path : "";
 #endif
 }
 
-
-std::string extractFileNameFromURL(const std::string& url)
+fs::path workingDirectory(const fs::path& path)
 {
-    size_t lastSlash = url.find_last_of("/");
-    if (lastSlash != std::string::npos && lastSlash + 1 < url.size()) {
-        return url.substr(lastSlash + 1);
+    return path.empty() ? fs::current_path() : path;
+}
+
+int exitCode(const bp::child& process)
+{
+#ifndef _WIN32
+    if (WIFSIGNALED(process.native_exit_code())) {
+        return 128 + WTERMSIG(process.native_exit_code());
     }
-    return "no_flie_downloaded";
+#endif
+    return process.exit_code();
 }
 
-
-bool Utils::downloadFile(const std::string& url, const std::string& fullOutputPath)
+std::vector<unsigned int> versionParts(const std::string& version)
 {
-    #ifdef _WIN32
-        if (fs::exists(fullOutputPath)) {
-            spdlog::info("File already exists: {}", fullOutputPath);
-            return true;
+    std::vector<unsigned int> parts;
+    const char* pos = version.data();
+    const char* end = pos + version.size();
+    while (pos < end) {
+        unsigned int value = 0;
+        const auto result = std::from_chars(pos, end, value);
+        if (result.ec != std::errc{}) {
+            return {};
         }
-
-        // Stream the download so we can log progress instead of relying on URLDownloadToFile.
-        HINTERNET hInternet = InternetOpenA("PyAppExecDownloader", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
-        if (!hInternet) {
-            spdlog::error("InternetOpenA failed while downloading {}", url);
-            return false;
+        parts.push_back(value);
+        pos = result.ptr;
+        if (pos == end || *pos != '.') {
+            break;
         }
-
-        HINTERNET hUrl = InternetOpenUrlA(hInternet, url.c_str(), NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_RELOAD, 0);
-        if (!hUrl) {
-            spdlog::error("InternetOpenUrlA failed for {}", url);
-            InternetCloseHandle(hInternet);
-            return false;
+        ++pos;
+        if (pos == end) {
+            return {};
         }
-
-        DWORD contentLength = 0;
-        DWORD len = sizeof(contentLength);
-        if (!HttpQueryInfoA(hUrl, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &contentLength, &len, NULL)) {
-            contentLength = 0;
-        }
-
-        std::ofstream out(fullOutputPath, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            spdlog::error("Failed to open {} for writing", fullOutputPath);
-            InternetCloseHandle(hUrl);
-            InternetCloseHandle(hInternet);
-            return false;
-        }
-
-        std::string sizeSuffix;
-        if (contentLength) {
-            sizeSuffix = " (" + std::to_string(contentLength / (1024 * 1024)) + " MB)";
-        }
-        spdlog::info("Downloading {} to {}{}", url, fullOutputPath, sizeSuffix);
-
-        const DWORD bufferSize = 64 * 1024;
-        std::vector<char> buffer(bufferSize);
-        size_t downloaded = 0;
-        size_t nextLogThreshold = contentLength ? std::max<size_t>(1024 * 1024, contentLength / 20) : 5 * 1024 * 1024;
-
-        while (true) {
-            DWORD bytesRead = 0;
-            if (!InternetReadFile(hUrl, buffer.data(), bufferSize, &bytesRead)) {
-                spdlog::error("InternetReadFile failed while downloading {}", url);
-                out.close();
-                fs::remove(fullOutputPath);
-                InternetCloseHandle(hUrl);
-                InternetCloseHandle(hInternet);
-                return false;
-            }
-            if (bytesRead == 0) {
-                break; // done
-            }
-            out.write(buffer.data(), bytesRead);
-            downloaded += bytesRead;
-
-            if (downloaded >= nextLogThreshold) {
-                double mb = static_cast<double>(downloaded) / (1024.0 * 1024.0);
-                if (contentLength) {
-                    double percent = (static_cast<double>(downloaded) * 100.0) / static_cast<double>(contentLength);
-                    spdlog::info("Downloaded {:.2f} MB ({:.1f}%)", mb, percent);
-                } else {
-                    spdlog::info("Downloaded {:.2f} MB", mb);
-                }
-                nextLogThreshold = downloaded + (contentLength ? std::max<size_t>(1024 * 1024, contentLength / 20) : 5 * 1024 * 1024);
-            }
-        }
-
-        out.close();
-        InternetCloseHandle(hUrl);
-        InternetCloseHandle(hInternet);
-
-        spdlog::info("Download succeeded: {}", fullOutputPath);
-        return true;
-
-    #else
-        std::string command = "curl -C - -L -o \"" + fullOutputPath + "\" \"" + url + "\"";
-        FILE* pipe = popen(command.c_str(), "r");
-        if (!pipe) return false;
-        int status = pclose(pipe);
-        return status == 0;
-    #endif
+    }
+    return parts;
 }
 
+using CurlHandle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
 
-bool Utils::isFileComplete(const std::string& filePath, const std::string& fileUrl) {
-    if (!fs::exists(filePath)) return false;
-
-    size_t remoteSize = Utils::getRemoteFileSize(fileUrl);
-    if (remoteSize == 0) return false;
-
-    return fs::file_size(filePath) == remoteSize;
+CurlHandle openCurl(const std::string& url)
+{
+    static const bool initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+    CurlHandle curl(initialized ? curl_easy_init() : nullptr, curl_easy_cleanup);
+    if (!curl) {
+        throw std::runtime_error("Unable to initialize downloader.");
+    }
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "PyAppExec");
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https,file,ftp,ftps");
+    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "http,https,ftp,ftps");
+#else
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS |
+                     CURLPROTO_FILE | CURLPROTO_FTP | CURLPROTO_FTPS);
+    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS |
+                     CURLPROTO_FTP | CURLPROTO_FTPS);
+#endif
+    return curl;
 }
 
+size_t writeDownload(char* data, size_t size, size_t count, void* context)
+{
+    auto& output = *static_cast<std::ofstream*>(context);
+    const size_t bytes = size * count;
+    output.write(data, static_cast<std::streamsize>(bytes));
+    return output ? bytes : 0;
+}
 
-size_t Utils::getRemoteFileSize(const std::string& url) {
-    #ifdef _WIN32
-        HINTERNET hInternet = InternetOpenA("FileSizeChecker", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
-        if (!hInternet) {
-            spdlog::error("InternetOpenA failed while checking {}", url);
-            return 0;
+int reportDownload(void* context, curl_off_t total, curl_off_t downloaded,
+                   curl_off_t, curl_off_t)
+{
+    auto& last = *static_cast<curl_off_t*>(context);
+    const curl_off_t step = total > 0 ? std::max<curl_off_t>(1024 * 1024, total / 10)
+                                     : 5 * 1024 * 1024;
+    if (downloaded >= last + step) {
+        last = downloaded;
+        spdlog::info("Downloaded {:.1f} MB", static_cast<double>(downloaded) / (1024 * 1024));
+    }
+    return 0;
+}
+
+} // namespace
+
+fs::path Utils::findExecutable(const std::string& program,
+                               const std::vector<fs::path>& preferredPaths,
+                               const fs::path& workingDir)
+{
+    if (program.empty()) {
+        return {};
+    }
+    fs::path name = AppPaths::fromUtf8(program);
+    if (name.has_parent_path() || name.is_absolute()) {
+        return findFile(name.is_absolute() ? name : workingDirectory(workingDir) / name);
+    }
+    for (const auto& directory : preferredPaths) {
+        if (auto path = findFile(directory / name); !path.empty()) {
+            return path;
         }
-
-        HINTERNET hUrl = InternetOpenUrlA(hInternet, url.c_str(), NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_RELOAD, 0);
-        if (!hUrl) {
-            spdlog::error("InternetOpenUrlA failed for {}", url);
-            InternetCloseHandle(hInternet);
-            return 0;
+    }
+    for (const auto& entry : executableSearchDirectories()) {
+        if (auto path = findFile(entry / name); !path.empty()) {
+            return path;
         }
+    }
+    return {};
+}
 
-        DWORD fileSize = 0;
-        DWORD fileSizeSize = sizeof(fileSize);
-
-        if (!HttpQueryInfoA(hUrl, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &fileSize, &fileSizeSize, NULL)) {
-            spdlog::error("HttpQueryInfoA failed for {}", url);
-            fileSize = 0;
+std::vector<fs::path> Utils::executableSearchDirectories()
+{
+#ifdef _WIN32
+    const char separator = ';';
+#else
+    const char separator = ':';
+#endif
+    std::vector<fs::path> result;
+    std::istringstream paths(pathEnvironment());
+    std::string entry;
+    while (std::getline(paths, entry, separator)) {
+        if (entry.empty()) {
+            continue;
         }
+        if (entry.size() >= 2 && entry.front() == '"' && entry.back() == '"') {
+            entry = entry.substr(1, entry.size() - 2);
+        }
+        if (!entry.empty()) {
+            result.push_back(fs::absolute(AppPaths::fromUtf8(entry)));
+        }
+    }
+    return result;
+}
 
-        InternetCloseHandle(hUrl);
-        InternetCloseHandle(hInternet);
-
-        return fileSize;
-
-    #else
-        std::string command = "curl -sI " + url + " | grep -i Content-Length | tr -d '\\r' | awk '{print $2}'";
-        FILE* pipe = popen(command.c_str(), "r");
-        if (!pipe) return 0;
-
-        char buffer[128];
-        size_t fileSize = 0;
-        
-        if (fgets(buffer, sizeof(buffer), pipe)) {
-            try {
-                fileSize = std::stoull(std::string(buffer));
-            } catch (const std::exception&) {
-                fileSize = 0;
+std::vector<std::string> Utils::parseArguments(const std::string& command)
+{
+    std::vector<std::string> args;
+    std::string current;
+    char quote = '\0';
+    bool started = false;
+    for (std::size_t i = 0; i < command.size(); ++i) {
+        const char ch = command[i];
+        if (ch == '\\' && quote != '\'' && i + 1 < command.size()) {
+            const char next = command[i + 1];
+            const bool escapedQuote = next == '"' || (!quote && next == '\'');
+            const bool escapedSpace = !quote && std::isspace(static_cast<unsigned char>(next));
+            if (escapedQuote || escapedSpace) {
+                current.push_back(next);
+                ++i;
+                started = true;
+                continue;
             }
         }
-        pclose(pipe);
-        return fileSize;
-    #endif
+        if (quote) {
+            if (ch == quote) {
+                quote = '\0';
+            } else {
+                current.push_back(ch);
+            }
+        } else if (ch == '"' || ch == '\'') {
+            quote = ch;
+            started = true;
+        } else if (std::isspace(static_cast<unsigned char>(ch))) {
+            if (started) {
+                args.push_back(current);
+                current.clear();
+                started = false;
+            }
+        } else {
+            current.push_back(ch);
+            started = true;
+        }
+    }
+    if (quote) {
+        throw std::runtime_error("Unterminated quoted command argument.");
+    }
+    if (started) {
+        args.push_back(current);
+    }
+    return args;
 }
 
-
-std::string Utils::getFileNameFromUrl(const std::string& url) {
-    size_t lastSlash = url.find_last_of('/');
-    if (lastSlash == std::string::npos) return "";
-    return url.substr(lastSlash + 1);
-}
-
-
-std::string Utils::runAndCaptureOutput(const std::string& cmd, bool captureStderr) {
-    std::ostringstream output;
-    bp::ipstream outStream;
-
+std::string Utils::runAndCaptureOutput(const fs::path& executable,
+                                       const std::vector<std::string>& args,
+                                       bool captureStderr,
+                                       const fs::path& workingDir,
+                                       const Environment& environment)
+{
+    if (executable.empty()) {
+        throw std::runtime_error("Executable not found.");
+    }
+    bp::ipstream stream;
+    const auto program = executable.native();
+    const auto nativeArgs = processArguments(args);
+    const auto directory = workingDirectory(workingDir).native();
+    auto env = processEnvironment(environment);
+    bp::group group;
     bp::child process = captureStderr
-        ? bp::child(cmd, bp::std_out > outStream, bp::std_err > outStream BP_WIN_HIDE_ARGS)
-        : bp::child(cmd, bp::std_out > outStream, bp::std_err > bp::null BP_WIN_HIDE_ARGS);
+        ? bp::child(bp::exe = program, bp::args = nativeArgs, bp::start_dir = directory,
+                    bp::env = env, (bp::std_out & bp::std_err) > stream,
+                    bp::std_in < bp::null, ProcessOptions(program, nativeArgs), group)
+        : bp::child(bp::exe = program, bp::args = nativeArgs, bp::start_dir = directory,
+                    bp::env = env, bp::std_out > stream, bp::std_err > bp::null,
+                    bp::std_in < bp::null, ProcessOptions(program, nativeArgs), group);
 
-    std::string line;
-    while (std::getline(outStream, line)) {
-        output << line << "\n";
+    std::ostringstream output;
+    std::thread reader([&] { output << stream.rdbuf(); });
+    const bool finished = process.wait_for(std::chrono::seconds(30));
+    if (!finished) {
+        std::error_code ec;
+        group.terminate(ec);
+        process.wait();
     }
-
-    process.wait();
-    if (process.exit_code() != 0) {
-        throw std::runtime_error("Command failed with exit code: " + std::to_string(process.exit_code()));
+    // A version-check command should not leave background descendants holding
+    // the output pipe open after it exits.
+    std::error_code ec;
+    group.terminate(ec);
+    reader.join();
+    if (!finished) {
+        throw std::runtime_error("Command timed out: " + AppPaths::toUtf8(executable));
     }
-
+    if (exitCode(process) != 0) {
+        throw std::runtime_error("Command exited with code " + std::to_string(exitCode(process)) +
+                                 ": " + AppPaths::toUtf8(executable));
+    }
     return output.str();
 }
 
-
-std::string Utils::extractVersion(const std::string& output, const std::string& regexPattern)
+std::string Utils::runAndCaptureOutput(const std::string& command, bool captureStderr)
 {
-    std::regex versionRegex(regexPattern);
-    std::smatch match;
-    if (std::regex_search(output, match, versionRegex)) {
-        return match.str(1);
+    auto args = parseArguments(command);
+    if (args.empty()) {
+        throw std::runtime_error("Empty command.");
     }
-    return "";
+    auto executable = findExecutable(args.front());
+    args.erase(args.begin());
+    return runAndCaptureOutput(executable, args, captureStderr);
 }
 
+int Utils::runProcess(const fs::path& executable,
+                      const std::vector<std::string>& args,
+                      const fs::path& workingDir,
+                      const std::string& action,
+                      const Environment& environment,
+                      bool captureOutput,
+                      bool detach)
+{
+    try {
+        if (executable.empty()) {
+            throw std::runtime_error("Executable not found.");
+        }
+        const auto program = executable.native();
+        const auto nativeArgs = processArguments(args);
+        const auto directory = workingDirectory(workingDir).native();
+        auto env = processEnvironment(environment);
+        if (detach) {
+            bp::child process(bp::exe = program, bp::args = nativeArgs, bp::start_dir = directory,
+                              bp::env = env, bp::std_in < bp::null, bp::std_out > bp::null,
+                              bp::std_err > bp::null, ProcessOptions(program, nativeArgs, true, true));
+            process.detach();
+            return 0;
+        }
+        if (!captureOutput) {
+            bp::child process(bp::exe = program, bp::args = nativeArgs,
+                              bp::start_dir = directory, bp::env = env,
+                              ProcessOptions(program, nativeArgs, false));
+            process.wait();
+            return exitCode(process);
+        }
+
+        bp::ipstream out;
+        bp::ipstream err;
+        bp::child process(bp::exe = program, bp::args = nativeArgs, bp::start_dir = directory,
+                          bp::env = env, bp::std_out > out, bp::std_err > err,
+                          bp::std_in < bp::null, ProcessOptions(program, nativeArgs));
+
+        auto logStream = [&](bp::ipstream& stream, bool error) {
+            std::string line;
+            while (std::getline(stream, line)) {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (error) {
+                    spdlog::warn("{}: {}", action, line);
+                } else {
+                    spdlog::info("{}: {}", action, line);
+                }
+            }
+        };
+        std::jthread outThread(logStream, std::ref(out), false);
+        std::jthread errThread(logStream, std::ref(err), true);
+        process.wait();
+        return exitCode(process);
+    } catch (const std::exception& error) {
+        spdlog::error("Failed to {}: {}", action, error.what());
+        return 1;
+    }
+}
+
+int Utils::runShellCommand(const std::string& command, const fs::path& workingDir,
+                           const Environment& environment, bool captureOutput)
+{
+#ifdef _WIN32
+    const wchar_t* comspec = _wgetenv(L"COMSPEC");
+    const fs::path shell = comspec && *comspec ? fs::path(comspec) : findExecutable("cmd.exe");
+    return runProcess(shell, {"/d", "/s", "/c", command}, workingDir, "run install command",
+                      environment, captureOutput);
+#else
+    return runProcess("/bin/sh", {"-c", command}, workingDir, "run install command",
+                      environment, captureOutput);
+#endif
+}
+
+std::vector<char> Utils::extractResource(const std::string& resourceName)
+{
+    resources_get_resource();
+    const std::string path = "/net/quicknode/pyappexec/scripts/" + resourceName;
+    GBytes* bytes = g_resources_lookup_data(path.c_str(), G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
+    if (!bytes) {
+        return {};
+    }
+    gsize size;
+    const char* data = static_cast<const char*>(g_bytes_get_data(bytes, &size));
+    std::vector<char> result(data, data + size);
+    g_bytes_unref(bytes);
+    return result;
+}
+
+std::string Utils::runPythonScriptFromResourceAndCaptureOutput(const std::string& scriptName,
+                                                              const fs::path& python)
+{
+    auto script = extractResource(scriptName);
+    if (script.empty()) {
+        throw std::runtime_error("Missing embedded Python script: " + scriptName);
+    }
+    return runAndCaptureOutput(python, {"-I", "-c", std::string(script.begin(), script.end())});
+}
+
+fs::path Utils::uniqueSibling(const fs::path& path)
+{
+    fs::path candidate;
+    do {
+        gchar* uuid = g_uuid_string_random();
+        candidate = path;
+        candidate += std::string(".pyappexec-") + uuid;
+        g_free(uuid);
+    } while (fs::exists(candidate) || AppPaths::isLink(candidate));
+    return candidate;
+}
+
+void Utils::replaceFile(const fs::path& source, const fs::path& destination)
+{
+#ifdef _WIN32
+    if (!MoveFileExW(source.c_str(), destination.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        throw std::system_error(GetLastError(), std::system_category(), "Replacing file");
+    }
+#else
+    fs::rename(source, destination);
+#endif
+}
+
+void Utils::atomicWrite(const fs::path& path, const std::string& data)
+{
+    fs::create_directories(path.parent_path());
+    const fs::path temporary = uniqueSibling(path);
+    try {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        out.close();
+        if (!out) {
+            throw std::runtime_error("Unable to write " + AppPaths::toUtf8(temporary));
+        }
+        replaceFile(temporary, path);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(temporary, ec);
+        throw;
+    }
+}
+
+std::string Utils::sha256(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Unable to read " + AppPaths::toUtf8(path));
+    }
+    std::unique_ptr<GChecksum, decltype(&g_checksum_free)> checksum(
+        g_checksum_new(G_CHECKSUM_SHA256), g_checksum_free);
+    std::array<unsigned char, 65536> buffer{};
+    while (input) {
+        input.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
+        g_checksum_update(checksum.get(), buffer.data(), static_cast<gssize>(input.gcount()));
+    }
+    if (input.bad()) {
+        throw std::runtime_error("Unable to read " + AppPaths::toUtf8(path));
+    }
+    return g_checksum_get_string(checksum.get());
+}
+
+std::string Utils::sha256Text(const std::string& data)
+{
+    gchar* digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+        reinterpret_cast<const guchar*>(data.data()), data.size());
+    std::string result(digest);
+    g_free(digest);
+    return result;
+}
+
+bool Utils::downloadFile(const std::string& url, const fs::path& output,
+                         const std::string& expectedSha256)
+{
+    const fs::path temporary = uniqueSibling(output);
+    try {
+        fs::create_directories(output.parent_path());
+        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            throw std::runtime_error("Unable to open download destination.");
+        }
+        auto curl = openCurl(url);
+        curl_off_t lastProgress = 0;
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeDownload);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &file);
+        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, reportDownload);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &lastProgress);
+        spdlog::info("Downloading {} to {}", url, AppPaths::toUtf8(output));
+        const CURLcode result = curl_easy_perform(curl.get());
+        file.close();
+        if (result != CURLE_OK) {
+            throw std::runtime_error(curl_easy_strerror(result));
+        }
+        if (!file || fs::file_size(temporary) == 0) {
+            throw std::runtime_error("Download is empty or could not be written.");
+        }
+        if (!expectedSha256.empty() && sha256(temporary) != expectedSha256) {
+            throw std::runtime_error("SHA-256 checksum does not match.");
+        }
+        replaceFile(temporary, output);
+        spdlog::info("Download completed: {}", AppPaths::toUtf8(output));
+        return true;
+    } catch (const std::exception& error) {
+        std::error_code ec;
+        fs::remove(temporary, ec);
+        spdlog::error("Download failed for {}: {}", url, error.what());
+        return false;
+    }
+}
+
+std::uintmax_t Utils::getRemoteFileSize(const std::string& url)
+{
+    try {
+        auto curl = openCurl(url);
+        curl_easy_setopt(curl.get(), CURLOPT_NOBODY, 1L);
+        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 5L);
+        if (curl_easy_perform(curl.get()) != CURLE_OK) {
+            return 0;
+        }
+        curl_off_t size = 0;
+        if (curl_easy_getinfo(curl.get(), CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size) != CURLE_OK ||
+            size <= 0) {
+            return 0;
+        }
+        return static_cast<std::uintmax_t>(size);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+std::string Utils::getFileNameFromUrl(const std::string& url)
+{
+    const std::string path = url.substr(0, url.find_first_of("?#"));
+    const auto slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string Utils::extractVersion(const std::string& output, const std::string& pattern)
+{
+    std::smatch match;
+    if (std::regex_search(output, match, std::regex(pattern))) {
+        return match.str(match.size() > 1 ? 1 : 0);
+    }
+    return {};
+}
 
 bool Utils::isVersionAtLeast(const std::string& current, const std::string& required)
 {
-    auto parseVersion = [](const std::string& v) {
-        std::istringstream stream(v);
-        int major = 0, minor = 0, patch = 0;
-        char dot;
-        stream >> major >> dot >> minor;
-        if (!(stream >> dot >> patch)) patch = 0;
-        return std::tuple{major, minor, patch};
-    };
-
-    return parseVersion(current) >= parseVersion(required);
-}
-
-
-bool Utils::isWindows() {
-#ifdef _WIN32
-    return true;
-#else
-    return false;
-#endif
-}
-
-
-bool Utils::isLinux() {
-#ifdef __linux__
-    return true;
-#else
-    return false;
-#endif
-}
-
-   
-bool Utils::isMacOS() {
-#ifdef __APPLE__
-    return true;
-#else
-    return false;
-#endif
-}
-
-int Utils::runCommand(const std::string& command, bool require_admin)
-{
-    (void)require_admin; // admin elevation not implemented; reserved for future use
-#ifdef _WIN32
-    return std::system(command.c_str());
-#else
-    return std::system(command.c_str());
-#endif
+    auto installed = versionParts(current);
+    auto minimum = versionParts(required);
+    if (installed.empty() || minimum.empty()) {
+        return false;
+    }
+    const std::size_t length = std::max(installed.size(), minimum.size());
+    installed.resize(length, 0);
+    minimum.resize(length, 0);
+    return installed >= minimum;
 }
