@@ -5,10 +5,10 @@
 #include <string>
 
 
-SpecConfig::SpecConfig(const std::string& filename) : reader(filename)
+SpecConfig::SpecConfig(const std::filesystem::path& filename) : reader(filename)
 {
     if (reader.ParseError() != 0) {
-        throw std::runtime_error("Failed to load config file: " + filename);
+        throw std::runtime_error("Failed to load config file: " + filename.string());
     }
 
     try {
