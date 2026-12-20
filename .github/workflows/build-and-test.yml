@@ -1,0 +1,63 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config qt6-base-dev libboost-dev libboost-filesystem-dev libboost-system-dev libglib2.0-dev libspdlog-dev libcurl4-openssl-dev libarchive-dev python3-venv
+      - name: Build launchers and installer
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+      - name: Headless build
+        run: |
+          cmake -S . -B build/headless -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_GUI_LAUNCHER=OFF -DBUILD_INSTALLER=OFF -DBUILD_TESTING=ON -DCMAKE_DISABLE_FIND_PACKAGE_Qt6=TRUE
+          cmake --build build/headless --parallel 2
+          ctest --test-dir build/headless --output-on-failure
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: brew install boost glib libffi zlib qt spdlog curl libarchive pkg-config
+      - name: Build and test
+        run: |
+          scripts/build_macos.sh -DBUILD_TESTING=ON
+          ctest --test-dir build --output-on-failure
+      - name: Verify portable installer bundle
+        run: scripts/package_installer_app.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native build dependencies
+        shell: pwsh
+        run: |
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkgRoot) { $vcpkgRoot = 'C:\vcpkg' }
+          & "$vcpkgRoot\vcpkg.exe" install qtbase spdlog boost-filesystem boost-process glib curl libarchive --triplet x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+      - name: Build and test
+        shell: pwsh
+        run: |
+          cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Release --output-on-failure
