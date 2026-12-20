@@ -1,0 +1,17 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.5.0] - 2026-12-20
+
+- Find a compatible Python interpreter more reliably, including when several versions are installed. Improved minimum-version checks and automatic Python installation on Linux.
+- Repair incomplete or incompatible virtual environments and detect changes to included requirements and constraints files when installing Python packages.
+- Protect existing project files during installation, updates, and uninstallation. Interrupted installations can be recovered, and the reset helper now removes the correct managed virtual environment.
+- Choose the Python entry script and an optional requirements file in the installer. Projects without Python package dependencies can now be installed without creating an empty requirements file.
+- Distribute the smaller **CLI-only** launcher on Windows, macOS, and Linux. The CLI can also be built without Qt.
+- Launch the requested application reliably when selecting a configuration file in either GUI or CLI mode. Pass application arguments after `--`, use interactive terminal input, and receive the application's exit code.
+- Improved handling of quoted configuration values, paths with spaces, and multiple environment variables. Setup can continue when the usual log directory is unavailable, and the GUI saves its combined output.
+- Reuse cached downloads offline and configure SHA-256 checksums to verify downloaded tools. Archives are extracted and checked before replacing existing installations.
+- Improved external tool detection, version checks, and executable search paths, with clearer errors when a required tool is unavailable.
+- Create macOS installer and application bundles with deployed runtime libraries, improved signing checks, and a helper for creating DMG files.
+- Updated documentation and automated build and regression tests for Linux, macOS, and Windows.

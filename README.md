@@ -1,4 +1,4 @@
-# PyAppExec ![Version](https://img.shields.io/badge/version-0.4.0-blue)
+# PyAppExec ![Version](https://img.shields.io/badge/version-0.5.0-blue)
 
 <div align="center">
   <img src="docs/logo-256.png" alt="PyAppExec logo" width="128" height="128">
@@ -26,6 +26,7 @@ PyAppExec is a cross-platform bootstrapper that prepares a Python application fo
 - [Sample Application](#sample-application)
 - [Development Notes](#development-notes)
 - [Troubleshooting](#troubleshooting)
+- [Changelog](CHANGELOG.md)
 - [Contributing](#contributing)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
