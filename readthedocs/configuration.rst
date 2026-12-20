@@ -1,21 +1,26 @@
 Configuration
 =============
 
-External requirements (Windows)
--------------------------------
+Configuration discovery
+-----------------------
 
-- Archives are downloaded into the per-app cache at ``%LOCALAPPDATA%\PyAppExec\<app_id>\distrib``. For the shipped FFmpeg requirement, that resolves to ``C:\Users\<you>\AppData\Local\PyAppExec\<app_id>\distrib\ffmpeg-release-essentials.zip``.
-- The target install directory is taken from ``requirement_n_install_dir``. In the sample INI this is ``%USERPROFILE%\FFmpeg``.
-- After extraction, the launcher looks for the executable name from ``requirement_n_version_check_command`` inside ``install_dir`` (recursing through nested folders such as ``ffmpeg-<version>-essentials_build\bin``). It copies the located binary to the install_dir root and rewrites the version check to that path before re-running it.
-- Set ``requirement_n_append_to_path = true`` to prepend the install_dir to ``PATH`` when launching your app.
+The launcher looks for pyappexec.ini next to its executable or in the current directory. macOS project launcher bundles can also locate the INI alongside the bundle. An explicit --config path takes precedence and resolves relative to the invocation directory.
 
-CLI vs GUI binaries
--------------------
+Main section
+------------
 
-- GUI binaries: ``pyappexec`` and ``pyappexec_installer``. Launch these normally (double-click/Start Menu); flags like ``--help``/``--version`` are only visible when you run them from a terminal.
-- CLI binary: ``pyappexec_cli`` (console subsystem). Use this in terminals/automation; it supports ``--help``, ``--version``, and the launcher flags documented above. GUI output is suppressed for ``--help``/``--version`` on the CLI build.
+Each OS has a [<OS>:main] section. Set python_min_ver, a stable app_id and exec_app_path. Use python_app_dir to change the project directory. The requirements_file setting is optional. The launcher resolves config_root relative to the INI and virtual_env_dir relative to the Python application directory.
 
-Hide GUI/CLI after success
---------------------------
+Use exec_app_args for configured application arguments. Quote values with spaces. Additional arguments can be supplied after --. Use exec_env for semicolon-separated environment assignments, for example APP_ENV=production;LOG_LEVEL=info.
 
-- Set ``GUI_CLI_HIDE_AFTER_SUCCESS = true`` under the ``[<OS>:main]`` section to suppress the GUI after a successful run and remember that preference. On Windows CLI builds, the same flag also causes the launcher console window to close after the target app starts (the app keeps running).
+External requirements
+---------------------
+
+External requirements use sequential numbered blocks in [<OS>:requirements]. Set a name, a version check command and a version regex/minimum as appropriate. Configure an installation command or download URL for tools that may be missing. Files are cached under <config_root>/distrib. Set requirement_n_sha256 to an expected 64-character SHA-256 digest.
+
+Supported archives are extracted into a staging directory and verified before replacing a managed installation. The requirement_n_standalone and requirement_n_install_dir settings control the target directory. With requirement_n_append_to_path = true, the verified executable's directory takes precedence in the child process's PATH.
+
+CLI and GUI
+-----------
+
+The GUI launcher is pyappexec and the CLI launcher is pyappexec_cli. Both support --config, --no-gui, --reset-gui, --reset-venv, --help and --version. Use GUI_CLI_HIDE_AFTER_SUCCESS = true to save a hide-GUI preference after a successful run. On Windows, the console launcher can detach the application when this option is enabled.

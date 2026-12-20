@@ -1,14 +1,22 @@
 Troubleshooting
 ===============
 
-FFmpeg missing on first run
----------------------------
+Python discovery
+----------------
 
-- The FFmpeg archive is downloaded to ``%LOCALAPPDATA%\PyAppExec\<app_id>\distrib``. Confirm the zip exists there.
-- Ensure ``requirement_1_install_dir`` points to a writable folder (for example ``%USERPROFILE%\FFmpeg``).
-- The launcher now searches ``install_dir`` for ``ffmpeg.exe`` after extraction and copies it to the install_dir root. If the version check still fails, delete the install_dir and rerun to force a fresh extract.
+Install a Python version that satisfies python_min_ver or set PYAPPEXEC_PYTHON to an absolute interpreter path. On Linux, PyAppExec can attempt to install Python with apt, dnf or pacman. If automatic installation is unavailable, consult the configured python_download_url.
 
-First-run dependency install
+Virtual environment failures
 ----------------------------
 
-- Python packages install only when the managed venv is missing or the requirements file changes. On subsequent runs you should see "Python dependencies already installed; requirements file unchanged."
+The launcher detects incomplete or incompatible managed environments and attempts to repair them. Close the application and use --reset-venv if you need to recreate the managed environment. A previous environment may be retained in a backup directory.
+
+External tools
+--------------
+
+Check the configured URL, SHA-256 digest and version check command. Downloads are cached under <config_root>/distrib. An unsuccessful download or extraction is reported as a failed setup, and a previously installed tool is preserved when replacement fails.
+
+Logs
+----
+
+The user-level rotating launcher log records provisioning progress. The GUI additionally saves its combined output to .pyappexec_gui.log next to the INI or in the application state directory.
