@@ -1,7 +1,7 @@
 GUI
 ===
 
-Set GUI = true to display the Qt bootstrap window. The window captures setup output and displays the launching application's status. The worker process receives the selected configuration and application arguments.
+Set GUI = true to display the bootstrap window. Windows uses native Win32 controls with system visual styles and DPI scaling. Linux and macOS use Qt Widgets. The window captures setup output and displays the launching application's status. The worker process receives the selected configuration and application arguments.
 
 Combined output is saved to .pyappexec_gui.log alongside the selected configuration. If the project directory is read-only, the launcher uses the application state directory instead. Setup output is captured even when console logging is disabled.
 

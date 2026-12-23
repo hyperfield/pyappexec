@@ -50,7 +50,7 @@ While PyInstaller, cx_Freeze and similar tools are excellent when you need a com
 - Ships with an optional GUI front-end that surfaces progress, embedded terminal output, and error dialogs.
 - Includes a GUI installer plus packaging script that auto-detects project structure, generates a starter `.ini` for you to customize, and produces ready-to-share artifacts (launcher folders for Windows/Linux and a branded `.app` on macOS).
 - Emits structured logs via `spdlog` so you can tail progress or integrate with external log collectors.
-- Embeds helper Python scripts via GLib resources so the launcher has zero runtime script dependencies.
+- Embeds helper Python scripts in native Windows resources or GLib resources on Linux and macOS.
 
 ## How It Works
 
@@ -70,8 +70,8 @@ While PyInstaller, cx_Freeze and similar tools are excellent when you need a com
 ├── main.cpp                # Entry point that drives the CLI/GUI bootstrapper
 ├── include/                # Public headers shared between the CLI and GUI layers
 ├── lib/                    # Core launcher implementation (AppBootstrapper, utils, etc.)
-├── gui/                    # Qt6 widgets for the optional front-end (MainWindow, GuiRunner)
-├── resources/              # GLib resource manifest plus embedded Python helper scripts
+├── gui/                    # Native Win32 and Qt Widgets front-ends
+├── resources/              # Native Windows and GLib resource definitions
 ├── scripts/                # Source copies of the embedded helper scripts
 ├── LICENSE / README.md     # Project metadata and documentation
 ```
@@ -84,8 +84,9 @@ To build the launcher you need:
 
 - A C++20 toolchain (GCC 11+, Clang 13+, or MSVC 19.30+).
 - CMake 3.16 or newer.
-- `pkg-config` and the development headers for `gio-2.0` (part of GLib) — these provide `glib-compile-resources` and the GIO runtime used to embed scripts. On macOS install them with `brew install glib libffi zlib`.
-- Qt 6 (Widgets module) headers and libraries when building the GUI launcher or installer.
+- `pkg-config` and the development headers for `gio-2.0` (GLib) on Linux and macOS. These provide `glib-compile-resources` and the GIO runtime. On macOS install them with `brew install glib libffi zlib`.
+- Qt 6 (Widgets module) headers and libraries for GUI builds on Linux and macOS. Windows uses the native controls supplied by the Windows SDK.
+- nlohmann/json headers for the installer (a header-only dependency).
 - [spdlog](https://github.com/gabime/spdlog) (header-only logging library) for structured logging output.
 - Boost with the Process headers **and** the Filesystem/System libraries (Boost.Process depends on the compiled `boost_filesystem` + `boost_system` pair on Linux).
 - libcurl and libarchive development libraries for downloads and staged archive extraction.
@@ -100,20 +101,20 @@ Install the toolchain and development headers via your package manager before ru
 
   ```bash
   sudo apt update
-  sudo apt install build-essential cmake pkg-config libglib2.0-dev qt6-base-dev libspdlog-dev libboost-dev libboost-filesystem-dev libboost-system-dev libcurl4-openssl-dev libarchive-dev
+  sudo apt install build-essential cmake pkg-config libglib2.0-dev qt6-base-dev libspdlog-dev libboost-dev libboost-filesystem-dev libboost-system-dev libcurl4-openssl-dev libarchive-dev nlohmann-json3-dev
   ```
   > If `cmake` reports `Could not find a package configuration file provided by "boost_filesystem"`, it means the `libboost-filesystem-dev` package is missing; install it alongside `libboost-dev` so Boost.Process can link against the filesystem/system libraries.
 
 - **Fedora-based (Fedora, RHEL, CentOS Stream):**
 
   ```bash
-  sudo dnf install @development-tools cmake pkgconf-pkg-config glib2-devel qt6-qtbase-devel spdlog-devel boost-devel libcurl-devel libarchive-devel
+  sudo dnf install @development-tools cmake pkgconf-pkg-config glib2-devel qt6-qtbase-devel spdlog-devel boost-devel libcurl-devel libarchive-devel json-devel
   ```
 
 - **Arch-based (Arch, Manjaro, EndeavourOS):**
 
   ```bash
-  sudo pacman -S --needed base-devel cmake pkgconf glib2 qt6-base spdlog boost curl libarchive
+  sudo pacman -S --needed base-devel cmake pkgconf glib2 qt6-base spdlog boost curl libarchive nlohmann-json
   ```
 
 After installing the dependencies, build with:
@@ -127,7 +128,7 @@ cmake --build build --parallel
 
 1. Install the dependencies:
    ```bash
-   brew install glib libffi zlib boost qt spdlog curl libarchive
+   brew install glib libffi zlib boost qt spdlog curl libarchive nlohmann-json
    ```
    Homebrew's `pkg-config` should expose `gio-2.0` after those installs; if it does not, export `PKG_CONFIG_PATH="/opt/homebrew/opt/libffi/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig:$PKG_CONFIG_PATH"` (adjust the prefixes if needed) and rerun `pkg-config --modversion gio-2.0` to confirm it resolves to the Homebrew install.
 2. Build:
@@ -144,7 +145,7 @@ cmake --build build --parallel
    ```powershell
    git clone https://github.com/microsoft/vcpkg.git C:\dev\vcpkg
    C:\dev\vcpkg\bootstrap-vcpkg.bat
-   C:\dev\vcpkg\vcpkg.exe install qtbase spdlog boost-filesystem boost-process glib curl libarchive --triplet x64-windows
+   C:\dev\vcpkg\vcpkg.exe install spdlog boost-filesystem boost-process curl libarchive nlohmann-json --triplet x64-windows
    ```
 3. Configure the project from a “x64 Native Tools Command Prompt for VS” (or Developer PowerShell) so MSVC is on `PATH`:
    ```powershell
@@ -154,10 +155,10 @@ cmake --build build --parallel
          -DVCPKG_TARGET_TRIPLET=x64-windows
    cmake --build build --parallel
    ```
-   > If CMake still complains that `Qt6 was not found`, confirm that `qtbase:x64-windows` was installed and that the same vcpkg root is passed via `CMAKE_TOOLCHAIN_FILE`. Setting `VCPKG_ROOT=C:\dev\vcpkg` globally also works.
+   > Windows GUI builds use Win32 common controls and the C++ workload's Windows SDK. The Windows installer-only build requires the nlohmann/json headers and Windows SDK. Use a fresh build directory when upgrading from a Qt-based Windows build to avoid stale runtime files. The installer copies the DLLs actually imported by the selected launcher.
    > If you run the PowerShell helper (`scripts/build_windows.ps1`) from the Developer shell, first relax the session policy with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` so the script can execute.
 
-The build step generates `resources.c` from `resources/resources.xml` using `glib-compile-resources`. Ensure that tool is discoverable on your `PATH`.
+Windows builds embed the Python helper in an executable resource. On Linux and macOS, the build generates `resources.c` from `resources/resources.xml` using `glib-compile-resources`. Ensure that tool is discoverable on your `PATH`.
 
 Use `-DBUILD_LAUNCHER=OFF` or `-DBUILD_INSTALLER=OFF` to selectively build the launchers or installer. To build just the CLI without Qt, configure with:
 
@@ -195,7 +196,7 @@ On macOS, if you distribute PyAppExec inside an `.app` bundle, launch flags (for
 
 ### PyAppExec Installer
 
-PyAppExec ships with an optional Qt-based installer that can scaffold a launcher/INI for an existing Python project. Build it via `cmake --build build --parallel --target pyappexec_installer` (or leave `-DBUILD_INSTALLER=ON`, which is the default). The installer stages changes, tracks installed artifacts and checks for filename conflicts. It allows you to:
+PyAppExec ships with an optional graphical installer that can scaffold a launcher/INI for an existing Python project. Build it via `cmake --build build --parallel --target pyappexec_installer` (or leave `-DBUILD_INSTALLER=ON`, which is the default). The installer stages changes, tracks installed artifacts and checks for filename conflicts. It allows you to:
 
 - Browse to a Python project root and auto-detect the entry point and requirements file.
 - Pick an application name and the name of the copied launcher binary (the PyAppExec executable is copied and renamed accordingly).
@@ -219,7 +220,7 @@ PyAppExec ships with an optional Qt-based installer that can scaffold a launcher
 
 ### GUI mode
 
-Set `GUI = true` under the relevant `[<OS>:main]` section to launch the Qt6 front-end. The GUI captures the launcher’s setup and Python process output, shows a progress indicator, and surfaces blocking error dialogs if anything fails. The window title automatically displays your Python app name followed by “(via PyAppExec)” so end users can immediately see that PyAppExec is handling the bootstrap. When a run completes successfully you can check “Hide GUI after successful runs” before closing the window; PyAppExec remembers that preference (per app) and skips the GUI going forward, automatically re-enabling it if a later run fails. The Help menu also exposes “About PyAppExec” and “About Qt” dialogs for attribution. Pass `--no-gui` on the command line or set `GUI = false` to force the traditional CLI experience even when the INI enables the GUI. Use `--config /path/to/pyappexec.ini` to point the launcher at a specific configuration file, and `--reset-gui` to clear any saved GUI suppression preference.
+Set `GUI = true` under the relevant `[<OS>:main]` section to open the graphical launcher. Windows uses native Win32 controls with system visual styles and DPI scaling. Linux and macOS use Qt Widgets. The GUI captures setup and Python process output, shows progress, and displays error dialogs. The window title includes the Python application name followed by “(via PyAppExec)”. After a successful run, select “Hide GUI after successful runs” to save a preference for that application. A later failure clears that preference. The Help menu provides application information and attribution. Pass `--no-gui` or set `GUI = false` to use CLI mode. Use `--config /path/to/pyappexec.ini` to select a configuration and `--reset-gui` to clear a saved GUI suppression preference.
 
 **Logging**
 - `log_console` and `log_level` in `[<OS>:main]` control console output; the GUI always captures stdout/stderr internally.
@@ -244,7 +245,7 @@ PyAppExec is driven by `pyappexec.ini`. Each operating system gets its own pair 
 | `exec_env` | no | Semicolon-separated list of `KEY=VALUE` pairs that override environment variables for the launched app. Quote values containing semicolons. |
 | `requirements_file` | no | Relative path to the Python requirements file. If omitted, Python dependency installation is skipped. |
 | `virtual_env_dir` | no | Directory to create the virtual environment in. If empty, defaults to `<config_root>/venv`. If relative, it is resolved against `python_app_dir`. |
-| `GUI` | no | `true` to launch the Qt front-end; `false` to stay purely CLI. Users can also pass `--no-gui` at runtime to force CLI regardless of config. |
+| `GUI` | no | `true` to open the graphical launcher, or `false` to use CLI mode. Users can also pass `--no-gui` at runtime to force CLI regardless of config. |
 | `GUI_CLI_HIDE_AFTER_SUCCESS` | no | `true` to automatically set the “hide GUI/CLI after successful runs” preference once a run succeeds; on Windows CLI builds it also closes the launcher console after the target app starts. |
 | `log_console` | no | `true` (default) to emit logs to stdout/stderr, `false` to silence console output (the GUI still captures logs internally). |
 | `log_level` | no | Minimum severity for console logs. Supports `trace`, `debug`, `info`, `warn`, `error`, `critical`, `off`. |
@@ -383,7 +384,7 @@ Open `_build/html/index.html` in your browser to inspect the generated documenta
 
 ## Development Notes
 
-- The launcher automatically embeds `scripts/get_python_version.py` using GLib resources; edit `resources/resources.xml` if you need to ship additional helper scripts.
+- The launcher automatically embeds `scripts/get_python_version.py`. On Windows, register additional helpers in `include/WindowsResources.h`, `resources/win/launcher_resources.rc.in` and `Utils::extractResource()`. On Linux and macOS, declare them in `resources/resources.xml`.
 - The launcher writes `.pyappexec_requirements_state` after successful dependency installation. The signature includes requirements and constraint file contents, the interpreter version and installed package versions.
 - CMake now emits `compile_commands.json` in your build directory (thanks to `CMAKE_EXPORT_COMPILE_COMMANDS=ON`). Point Codacy/Cppcheck at that file (or copy it to the repo root) so they analyze the real translation units instead of header-only snapshots.
 - Boost.Process handles subprocesses, libcurl handles downloads, and libarchive extracts supported archives. Provisioning is serialized with persistent per-app and per-environment locks.
@@ -406,7 +407,7 @@ The test scripts live under `tests/` and can be extended as the project grows.
 ## Troubleshooting
 
 - **Python not detected**: Confirm that a compatible interpreter is available on the `PATH`. On macOS, apps launched from Finder inherit the default `/usr/bin:/bin:/usr/sbin:/sbin` `PATH`, so PyAppExec now probes `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, and `/Library/Frameworks/Python.framework/Versions/Current/bin/python3` automatically; you can also export `PYAPPEXEC_PYTHON=/absolute/path/to/python3` before starting the launcher (or wrap your `.app` with that environment) to force a specific interpreter. On Linux, check the console logs to see if PyAppExec attempted package-manager installation.
-- **`glib-compile-resources` missing**: Install the GLib development tools package (`libglib2.0-dev-bin` on Debian/Ubuntu, `glib2` on Arch, `brew install glib` on macOS).
+- **`glib-compile-resources` missing on Linux or macOS**: Install the GLib development tools package (`libglib2.0-dev-bin` on Debian/Ubuntu, `glib2` on Arch, `brew install glib` on macOS).
 - **External requirement download fails**: Verify the URL, ensure HTTPS certificates are trusted, and check that the host is reachable in your deployment environment.
 - **Virtual environment issues**: Close the application, then use `--reset-venv` or the generated reset helper. PyAppExec also repairs incomplete or incompatible managed environments.
 
@@ -422,9 +423,10 @@ This project is released under the [MIT License](LICENSE).
 
 PyAppExec builds on the excellent work of the open-source community:
 
-- [Qt 6](https://www.qt.io/) for powering both the launcher and installer UIs.
+- [Qt 6](https://www.qt.io/) for the launcher and installer UIs on Linux and macOS.
+- [nlohmann/json](https://github.com/nlohmann/json) for installer manifests and recovery journals.
 - [Boost.Process](https://www.boost.org/doc/libs/release/doc/html/process.html) for portable process management.
-- [GLib/GIO](https://docs.gtk.org/gio/) for resource embedding and cross-platform file utilities.
+- [GLib/GIO](https://docs.gtk.org/gio/) for resource embedding and file utilities on Linux and macOS.
 - [spdlog](https://github.com/gabime/spdlog) for fast structured logging.
 - [ImageMagick](https://imagemagick.org/) for automating icon generation.
 
