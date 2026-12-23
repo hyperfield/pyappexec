@@ -242,40 +242,93 @@ class RuntimeTests(unittest.TestCase):
     def test_gui_uses_requested_configuration_and_captures_log(self):
         if self.gui is None:
             self.skipTest("Headless build")
-        # This UI regression is executed on Linux using Qt's offscreen plugin.
-        if not sys.platform.startswith("linux"):
-            self.skipTest("Requires the Linux offscreen test environment")
+        # Linux uses Qt's offscreen plugin; Windows uses the native desktop.
+        if os.name != "nt" and not sys.platform.startswith("linux"):
+            self.skipTest("Requires the Linux or Windows GUI test environment")
         default, _ = self.case("gui-default", script=
             "from pathlib import Path; Path('default-ran').write_text('yes')\n")
         requested, ini = self.case("gui-requested", options={
             "GUI": "true", "log_console": "false", "log_level": "off",
+            "GUI_CLI_HIDE_AFTER_SUCCESS": "true",
         }, script="from pathlib import Path\nimport sys\n"
-                  "Path('requested-ran').write_text(repr(sys.argv[1:]))\n"
-                  "print('REQUESTED_APP_RAN')\n", config_name="custom.ini")
-        launcher = default / "launcher"
+                  "Path('requested-ran').write_text(repr(sys.argv[1:]), encoding='utf-8')\n"
+                  "print('REQUESTED_APP_RAN')\n"
+                  "print('STDERR_MARK', file=sys.stderr)\n", config_name="custom.ini")
+        launcher = default / ("launcher" + SUFFIX)
         shutil.copy2(self.gui, launcher)
-        env = dict(self.env, QT_QPA_PLATFORM="offscreen")
-        runtime = self.root / "qt-runtime"
-        runtime.mkdir(mode=0o700, exist_ok=True)
-        env["XDG_RUNTIME_DIR"] = str(runtime)
+        env = dict(self.env)
+        if os.name == "nt":
+            for dll in self.gui.parent.glob("*.dll"):
+                shutil.copy2(dll, default / dll.name)
+        else:
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            runtime = self.root / "qt-runtime"
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            env["XDG_RUNTIME_DIR"] = str(runtime)
+        forwarded = ["--version", "", "argument with spaces", 'quote"slash\\', "føø"]
         with (requested / "launcher-output.txt").open("w") as output:
-            process = subprocess.Popen([str(launcher), "--config", str(ini), "--", "--version"],
+            process = subprocess.Popen([str(launcher), "--config", str(ini), "--", *forwarded],
                                        cwd=requested, env=env, stdout=output, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
+                                       start_new_session=os.name != "nt")
             try:
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + 30
                 log = requested / ".pyappexec_gui.log"
                 while time.monotonic() < deadline and process.poll() is None:
-                    if log.exists() and "REQUESTED_APP_RAN" in log.read_text(errors="replace"):
-                        break
+                    if log.exists():
+                        contents = log.read_text(encoding="utf-8", errors="replace")
+                        if "REQUESTED_APP_RAN" in contents and "STDERR_MARK" in contents:
+                            break
                     time.sleep(0.1)
                 self.assertFalse((default / "default-ran").exists())
-                self.assertEqual((requested / "requested-ran").read_text(), "['--version']")
-                self.assertIn("REQUESTED_APP_RAN", log.read_text())
+                self.assertEqual((requested / "requested-ran").read_text(encoding="utf-8"), repr(forwarded))
+                contents = log.read_text(encoding="utf-8")
+                self.assertIn("REQUESTED_APP_RAN", contents)
+                self.assertIn("STDERR_MARK", contents)
+                if os.name == "nt":
+                    self.close_native_window(process)
+                    self.assertEqual(process.wait(timeout=10), 0)
+                    preference = requested / "state" / ".pyappexec_gui_pref"
+                    self.assertEqual(preference.read_text(), "suppress_gui=1\n")
             finally:
                 if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    if os.name == "nt":
+                        process.terminate()
+                    else:
+                        os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=10)
+
+    def close_native_window(self, process):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetDlgItem.restype = wintypes.HWND
+        user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        enum_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and process.poll() is None:
+            windows = []
+
+            @enum_callback
+            def visit(window, _):
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+                if pid.value == process.pid:
+                    close = user32.GetDlgItem(window, 1)  # IDOK
+                    if close and user32.IsWindowEnabled(close):
+                        windows.append(window)
+                return True
+
+            user32.EnumWindows(visit, 0)
+            if windows:
+                user32.PostMessageW(windows[0], 0x0010, 0, 0)  # WM_CLOSE
+                return
+            time.sleep(0.1)
+        self.fail("The native GUI did not enable its Close button after the worker completed")
 
 
 if __name__ == "__main__":

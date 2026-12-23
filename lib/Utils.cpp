@@ -10,12 +10,13 @@ namespace bp = boost::process;
 #endif
 
 #include <curl/curl.h>
+#ifndef _WIN32
 #include <gio/gio.h>
 #include "resources.h"
+#endif
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -29,6 +30,10 @@ namespace bp = boost::process;
 
 #ifdef _WIN32
 #include <windows.h>
+#include "WindowsCommandLine.hpp"
+#include "WindowsProcess.hpp"
+#include "WindowsResources.h"
+#include <array>
 #else
 #include <sys/wait.h>
 #include <unistd.h>
@@ -52,27 +57,40 @@ ProcessEnvironment inheritedEnvironment()
     return boost::this_process::wenvironment();
 }
 
-std::wstring quoteWindowsArgument(const std::wstring& value)
+bool validStream(HANDLE handle)
 {
-    std::wstring result = L"\"";
-    std::size_t slashes = 0;
-    for (wchar_t ch : value) {
-        if (ch == L'\\') {
-            ++slashes;
-            continue;
-        }
-        if (ch == L'"') {
-            result.append(slashes * 2 + 1, L'\\');
-        } else {
-            result.append(slashes, L'\\');
-        }
-        slashes = 0;
-        result.push_back(ch);
-    }
-    result.append(slashes * 2, L'\\');
-    result.push_back(L'"');
-    return result;
+    return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
 }
+
+struct StandardStreams {
+    std::array<win32process::Handle, 3> owned;
+    std::array<HANDLE, 3> handles{};
+    win32process::ProcessAttributes attributes;
+
+    explicit StandardStreams(const std::array<HANDLE, 3>& original)
+    {
+        SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+        const HANDLE process = GetCurrentProcess();
+        for (std::size_t i = 0; i < original.size(); ++i) {
+            if (validStream(original[i])) {
+                HANDLE duplicate = nullptr;
+                if (!DuplicateHandle(process, original[i], process, &duplicate, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+                    win32process::processError("Duplicating a launcher standard stream");
+                }
+                owned[i].reset(duplicate);
+            } else {
+                owned[i].reset(CreateFileW(L"NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+                if (!owned[i]) {
+                    win32process::processError("Opening an unused launcher standard stream");
+                }
+            }
+            handles[i] = owned[i].get();
+        }
+        attributes.inheritHandles(handles.data(), handles.size());
+    }
+};
 
 // Boost.Process v1's Windows argument builder does not preserve empty
 // arguments or all backslash/quote combinations. Supply the CRT-compatible
@@ -81,16 +99,28 @@ struct ProcessOptions : bp::detail::handler_base {
     std::wstring commandLine;
     bool hide;
     bool detached;
+    std::shared_ptr<StandardStreams> streams;
     ProcessOptions(const ProcessString& program, const std::vector<ProcessString>& args,
                    bool hideConsole = true, bool detach = false)
-        : commandLine(quoteWindowsArgument(program)), hide(hideConsole), detached(detach)
+        : commandLine(WindowsCommandLine::quoteWindowsArgument(program)), hide(hideConsole), detached(detach)
     {
         if (_wcsicmp(fs::path(program).filename().c_str(), L"cmd.exe") == 0 &&
             args.size() == 4 && args[0] == L"/d" && args[1] == L"/s" && args[2] == L"/c") {
             commandLine += L" /d /s /c \"" + args[3] + L"\"";
         } else {
             for (const auto& arg : args) {
-                commandLine += L" " + quoteWindowsArgument(arg);
+                commandLine += L" " + WindowsCommandLine::quoteWindowsArgument(arg);
+            }
+        }
+
+        // GUI-subsystem launchers can run in CLI mode with redirected streams.
+        // Pass those explicitly to the child, including when there is no console.
+        if (!hide && !detached) {
+            const std::array<HANDLE, 3> original{GetStdHandle(STD_INPUT_HANDLE),
+                                                GetStdHandle(STD_OUTPUT_HANDLE),
+                                                GetStdHandle(STD_ERROR_HANDLE)};
+            if (std::any_of(original.begin(), original.end(), validStream)) {
+                streams = std::make_shared<StandardStreams>(original);
             }
         }
     }
@@ -103,6 +133,16 @@ struct ProcessOptions : bp::detail::handler_base {
         }
         if (detached) {
             exec.creation_flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        }
+        if (streams) {
+            exec.set_startup_info_ex();
+            exec.startup_info.dwFlags |= STARTF_USESTDHANDLES;
+            exec.startup_info.hStdInput = streams->handles[0];
+            exec.startup_info.hStdOutput = streams->handles[1];
+            exec.startup_info.hStdError = streams->handles[2];
+            exec.startup_info_ex.lpAttributeList =
+                reinterpret_cast<decltype(exec.startup_info_ex.lpAttributeList)>(streams->attributes.get());
+            exec.inherit_handles = true;
         }
     }
 };
@@ -520,6 +560,27 @@ int Utils::runShellCommand(const std::string& command, const fs::path& workingDi
 
 std::vector<char> Utils::extractResource(const std::string& resourceName)
 {
+#ifdef _WIN32
+    if (resourceName != "get_python_version.py") {
+        return {};
+    }
+    const auto module = GetModuleHandleW(nullptr);
+    const HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(PYAPPEXEC_PYTHON_VERSION_RESOURCE),
+                                        reinterpret_cast<LPCWSTR>(RT_RCDATA));
+    if (!resource) {
+        return {};
+    }
+    const HGLOBAL loaded = LoadResource(module, resource);
+    if (!loaded) {
+        return {};
+    }
+    const auto size = SizeofResource(module, resource);
+    const auto* data = static_cast<const char*>(LockResource(loaded));
+    if (!data || size == 0) {
+        return {};
+    }
+    return std::vector<char>(data, data + size);
+#else
     resources_get_resource();
     const std::string path = "/net/quicknode/pyappexec/scripts/" + resourceName;
     GBytes* bytes = g_resources_lookup_data(path.c_str(), G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
@@ -531,6 +592,7 @@ std::vector<char> Utils::extractResource(const std::string& resourceName)
     std::vector<char> result(data, data + size);
     g_bytes_unref(bytes);
     return result;
+#endif
 }
 
 std::string Utils::runPythonScriptFromResourceAndCaptureOutput(const std::string& scriptName,
@@ -541,77 +603,6 @@ std::string Utils::runPythonScriptFromResourceAndCaptureOutput(const std::string
         throw std::runtime_error("Missing embedded Python script: " + scriptName);
     }
     return runAndCaptureOutput(python, {"-I", "-c", std::string(script.begin(), script.end())});
-}
-
-fs::path Utils::uniqueSibling(const fs::path& path)
-{
-    fs::path candidate;
-    do {
-        gchar* uuid = g_uuid_string_random();
-        candidate = path;
-        candidate += std::string(".pyappexec-") + uuid;
-        g_free(uuid);
-    } while (fs::exists(candidate) || AppPaths::isLink(candidate));
-    return candidate;
-}
-
-void Utils::replaceFile(const fs::path& source, const fs::path& destination)
-{
-#ifdef _WIN32
-    if (!MoveFileExW(source.c_str(), destination.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw std::system_error(GetLastError(), std::system_category(), "Replacing file");
-    }
-#else
-    fs::rename(source, destination);
-#endif
-}
-
-void Utils::atomicWrite(const fs::path& path, const std::string& data)
-{
-    fs::create_directories(path.parent_path());
-    const fs::path temporary = uniqueSibling(path);
-    try {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        out.close();
-        if (!out) {
-            throw std::runtime_error("Unable to write " + AppPaths::toUtf8(temporary));
-        }
-        replaceFile(temporary, path);
-    } catch (...) {
-        std::error_code ec;
-        fs::remove(temporary, ec);
-        throw;
-    }
-}
-
-std::string Utils::sha256(const fs::path& path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("Unable to read " + AppPaths::toUtf8(path));
-    }
-    std::unique_ptr<GChecksum, decltype(&g_checksum_free)> checksum(
-        g_checksum_new(G_CHECKSUM_SHA256), g_checksum_free);
-    std::array<unsigned char, 65536> buffer{};
-    while (input) {
-        input.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
-        g_checksum_update(checksum.get(), buffer.data(), static_cast<gssize>(input.gcount()));
-    }
-    if (input.bad()) {
-        throw std::runtime_error("Unable to read " + AppPaths::toUtf8(path));
-    }
-    return g_checksum_get_string(checksum.get());
-}
-
-std::string Utils::sha256Text(const std::string& data)
-{
-    gchar* digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-        reinterpret_cast<const guchar*>(data.data()), data.size());
-    std::string result(digest);
-    g_free(digest);
-    return result;
 }
 
 bool Utils::downloadFile(const std::string& url, const fs::path& output,

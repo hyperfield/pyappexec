@@ -49,6 +49,51 @@ class InstallerTests(unittest.TestCase):
         assert_ok(result)
         self.assertIn("APP_RAN", result.stdout)
 
+    @unittest.skipUnless(os.name == "nt", "Windows runtime deployment")
+    def test_native_windows_launcher_excludes_and_upgrades_qt_and_glib_files(self):
+        folder = self.root / "native-project"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('APP_RAN')\n")
+        source = self.root / "native-build"
+        source.mkdir()
+        driver = source / self.driver.name
+        shutil.copy2(self.driver, driver)
+        shutil.copy2(self.launcher, source / self.launcher.name)
+        for dll in self.driver.parent.glob("*.dll"):
+            shutil.copy2(dll, source / dll.name)
+        (source / "Qt6Unused.dll").write_bytes(b"left over from an older build")
+        (source / "gio-2.0-0.dll").write_bytes(b"left over from an older build")
+        (source / "glib-2.0-0.dll").write_bytes(b"left over from an older build")
+        (source / "platforms").mkdir()
+        (source / "platforms" / "qwindows.dll").write_bytes(b"old platform plugin")
+
+        assert_ok(self.install(folder, driver=driver))
+        self.assertFalse(list(folder.glob("Qt6*.dll")))
+        self.assertFalse((folder / "gio-2.0-0.dll").exists())
+        self.assertFalse((folder / "glib-2.0-0.dll").exists())
+        self.assertFalse((folder / "platforms").exists())
+        manifest_path = folder / ".pyappexec-install.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        old_runtime = ("Qt6Core.dll", "platforms/qwindows.dll", "styles/qmodernwindowsstyle.dll",
+                       "gio-2.0-0.dll", "glib-2.0-0.dll")
+        for relative in old_runtime:
+            target = folder / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"previously installed runtime component")
+            manifest["files"][relative] = hashlib.sha256(target.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        unrelated = folder / "unrelated.dll"
+        unrelated.write_bytes(b"unrelated application file")
+
+        assert_ok(self.install(folder, driver=driver))
+        for relative in old_runtime:
+            self.assertFalse((folder / relative).exists())
+        self.assertEqual(unrelated.read_bytes(), b"unrelated application file")
+        result = run([folder / "launcher.exe", "--no-gui", "--config", folder / "pyappexec.ini"],
+                     cwd=folder, env=self.env)
+        assert_ok(result)
+        self.assertIn("APP_RAN", result.stdout)
+
     def test_installer_preserves_existing_files(self):
         folder = self.root / "project"
         folder.mkdir()
@@ -74,7 +119,7 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(outside.read_text(), "unrelated")
 
-    @unittest.skipIf(os.name == "nt" or OS_PREFIX == "MacOS", "Isolated native installer executable test")
+    @unittest.skipIf(OS_PREFIX == "MacOS", "Isolated native installer executable test")
     def test_failed_install_preserves_ini(self):
         folder = self.root / "project"
         ini = project(folder)
@@ -87,7 +132,7 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(ini.read_bytes(), previous)
 
-    @unittest.skipIf(os.name == "nt" or OS_PREFIX == "MacOS", "Isolated native installer executable test")
+    @unittest.skipIf(OS_PREFIX == "MacOS", "Isolated native installer executable test")
     def test_interrupted_install_is_rolled_back(self):
         folder = self.root / "interrupted-project"
         ini = project(folder)

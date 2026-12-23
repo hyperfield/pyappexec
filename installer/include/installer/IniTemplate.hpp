@@ -4,14 +4,14 @@
 #include "installer/ProjectInspector.hpp"
 #include "installer/SettingsModel.hpp"
 
-#include <QString>
+#include <string>
 
 namespace installer {
 
 class IniTemplate
 {
 public:
-    QString generate(const SettingsModel& settings, const InspectionResult& inspection) const;
+    std::string generate(const SettingsModel& settings, const InspectionResult& inspection) const;
 };
 
 } // namespace installer

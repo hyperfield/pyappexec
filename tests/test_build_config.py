@@ -26,6 +26,10 @@ def main() -> int:
         "gui/MainWindow.cpp",
         "gui/GuiRunner.cpp",
         "Qt6::Widgets",
+        "gui/win32/GuiRunner.cpp",
+        "gui/win32/NativeWindow.cpp",
+        "resources/win/launcher_resources.rc.in",
+        "configure_native_gui(pyappexec)",
         "find_package(spdlog",
         "spdlog::spdlog",
     ]

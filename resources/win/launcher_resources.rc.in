@@ -1,0 +1,4 @@
+#include <windows.h>
+#include "@CMAKE_SOURCE_DIR@/include/WindowsResources.h"
+
+PYAPPEXEC_PYTHON_VERSION_RESOURCE RCDATA "@CMAKE_SOURCE_DIR@/scripts/get_python_version.py"

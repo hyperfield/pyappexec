@@ -33,14 +33,14 @@ option(BUILD_TESTING "Build and register PyAppExec regression tests" OFF)
 include(CTest)
 
 option(BUILD_LAUNCHER "Build the PyAppExec launcher" ON)
-option(BUILD_GUI_LAUNCHER "Build the Qt GUI launcher alongside the CLI" ON)
+option(BUILD_GUI_LAUNCHER "Build the graphical launcher alongside the CLI" ON)
 option(BUILD_INSTALLER "Build the PyAppExec installer" ON)
 
 if(POLICY CMP0167)
     cmake_policy(SET CMP0167 OLD)
 endif()
 
-# vcpkg/Qt discovery convenience so developers can just point at a toolchain or VCPKG_ROOT
+# vcpkg discovery convenience for developers using a toolchain or VCPKG_ROOT
 set(_PYAPPEXEC_VCPKG_ROOT "")
 if(DEFINED CMAKE_TOOLCHAIN_FILE)
     get_filename_component(_pyappexec_toolchain_dir "${CMAKE_TOOLCHAIN_FILE}" DIRECTORY)
@@ -68,35 +68,21 @@ elseif(WIN32)
     set(_PYAPPEXEC_VCPKG_TRIPLET "x64-windows")
 endif()
 
-set(_PYAPPEXEC_QT6_DIR "")
-set(_PYAPPEXEC_QT6_PLUGINS_DIR "")
 if(_PYAPPEXEC_VCPKG_ROOT AND _PYAPPEXEC_VCPKG_TRIPLET)
-    set(_PYAPPEXEC_QT6_DIR "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share/Qt6")
-    list(APPEND CMAKE_PREFIX_PATH
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share/qt"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share/Qt"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share/qt6"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share/Qt6"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/share/qtbase"
-    )
+    if(DEFINED VCPKG_INSTALLED_DIR)
+        set(_PYAPPEXEC_INSTALLED_DIR "${VCPKG_INSTALLED_DIR}")
+    else()
+        set(_PYAPPEXEC_INSTALLED_DIR "${_PYAPPEXEC_VCPKG_ROOT}/installed")
+    endif()
+    set(_PYAPPEXEC_VCPKG_PREFIX "${_PYAPPEXEC_INSTALLED_DIR}/${_PYAPPEXEC_VCPKG_TRIPLET}")
+    list(APPEND CMAKE_PREFIX_PATH "${_PYAPPEXEC_VCPKG_PREFIX}" "${_PYAPPEXEC_VCPKG_PREFIX}/share")
     list(APPEND CMAKE_PROGRAM_PATH
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/tools"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/tools/pkgconf"
-        "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/tools/glib"
+        "${_PYAPPEXEC_VCPKG_PREFIX}/tools"
+        "${_PYAPPEXEC_VCPKG_PREFIX}/tools/pkgconf"
+        "${_PYAPPEXEC_VCPKG_PREFIX}/tools/glib"
     )
     list(REMOVE_DUPLICATES CMAKE_PREFIX_PATH)
     list(REMOVE_DUPLICATES CMAKE_PROGRAM_PATH)
-endif()
-if(_PYAPPEXEC_QT6_DIR AND EXISTS "${_PYAPPEXEC_QT6_DIR}")
-    set(Qt6_DIR "${_PYAPPEXEC_QT6_DIR}" CACHE PATH "Qt6 package directory" FORCE)
-endif()
-if(Qt6_DIR)
-    get_filename_component(_PYAPPEXEC_QT6_PREFIX "${Qt6_DIR}/../.." ABSOLUTE)
-    if(EXISTS "${_PYAPPEXEC_QT6_PREFIX}/Qt6/plugins")
-        set(_PYAPPEXEC_QT6_PLUGINS_DIR "${_PYAPPEXEC_QT6_PREFIX}/Qt6/plugins")
-    endif()
 endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile_commands.json for tooling" FORCE)
@@ -104,13 +90,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile_commands.json fo
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if((BUILD_LAUNCHER AND BUILD_GUI_LAUNCHER) OR BUILD_INSTALLER)
+set(CMAKE_AUTOMOC OFF)
+set(CMAKE_AUTORCC OFF)
+if(NOT WIN32 AND ((BUILD_LAUNCHER AND BUILD_GUI_LAUNCHER) OR BUILD_INSTALLER))
     set(CMAKE_AUTOMOC ON)
     set(CMAKE_AUTORCC ON)
 endif()
 
 if(WIN32)
-    add_compile_definitions(_WIN32_WINNT=0x0601)
+    add_compile_definitions(_WIN32_WINNT=0x0601 NOMINMAX)
 endif()
 
 add_compile_definitions(BOOST_PROCESS_VERSION=1)
@@ -133,31 +121,63 @@ function(set_common_runtime_output target_name)
     endif()
 endfunction()
 
-function(copy_windows_platform_plugin target_name)
-    if(NOT WIN32)
-        return()
-    endif()
-    if(TARGET Qt6::QWindowsIntegrationPlugin)
-        set(_plugin "$<TARGET_FILE:Qt6::QWindowsIntegrationPlugin>")
-    elseif(EXISTS "${_PYAPPEXEC_QT6_PLUGINS_DIR}/platforms/qwindows.dll")
-        set(_plugin "${_PYAPPEXEC_QT6_PLUGINS_DIR}/platforms/qwindows.dll")
-    else()
-        return()
-    endif()
-    add_custom_command(TARGET ${target_name} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target_name}>/platforms"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_plugin}"
-            "$<TARGET_FILE_DIR:${target_name}>/platforms/qwindows.dll")
-endfunction()
-
 if((BUILD_LAUNCHER AND BUILD_GUI_LAUNCHER) OR BUILD_INSTALLER)
-    set(QT_MIN_VERSION 6.0)
-    find_package(Qt6 ${QT_MIN_VERSION} COMPONENTS Widgets QUIET)
-    if(NOT Qt6_FOUND)
-        message(FATAL_ERROR
-            "Qt6 was not found. Ensure it is installed (e.g. vcpkg install qtbase:${_PYAPPEXEC_VCPKG_TRIPLET}) "
-            "or set Qt6_DIR/CMAKE_PREFIX_PATH to its CMake package directory.")
+    if(WIN32)
+        add_library(pyappexec_win32_ui STATIC gui/win32/NativeWindow.cpp)
+        target_include_directories(pyappexec_win32_ui PUBLIC include)
+        target_compile_definitions(pyappexec_win32_ui PUBLIC UNICODE _UNICODE)
+        target_link_libraries(pyappexec_win32_ui PUBLIC comctl32 user32 gdi32 shell32 ole32 uuid)
+        configure_file(${CMAKE_SOURCE_DIR}/resources/win/native_gui.rc.in
+                       ${CMAKE_BINARY_DIR}/native_gui.rc @ONLY)
+
+        function(configure_native_gui target_name)
+            target_sources(${target_name} PRIVATE ${CMAKE_BINARY_DIR}/native_gui.rc)
+            target_link_libraries(${target_name} PRIVATE pyappexec_win32_ui)
+            set_target_properties(${target_name} PROPERTIES
+                WIN32_EXECUTABLE TRUE AUTOMOC OFF AUTORCC OFF)
+            if(MSVC)
+                # The resource contains the application manifest, including DPI
+                # awareness and the v6 common-controls dependency.
+                target_link_options(${target_name} PRIVATE /MANIFEST:NO)
+            elseif(MINGW)
+                target_link_options(${target_name} PRIVATE -municode)
+            endif()
+        endfunction()
+    else()
+        set(QT_MIN_VERSION 6.0)
+        if(_PYAPPEXEC_VCPKG_PREFIX)
+            list(APPEND CMAKE_PREFIX_PATH
+                "${_PYAPPEXEC_VCPKG_PREFIX}/share/qt"
+                "${_PYAPPEXEC_VCPKG_PREFIX}/share/Qt"
+                "${_PYAPPEXEC_VCPKG_PREFIX}/share/qt6"
+                "${_PYAPPEXEC_VCPKG_PREFIX}/share/Qt6"
+                "${_PYAPPEXEC_VCPKG_PREFIX}/share/qtbase")
+        endif()
+        find_package(Qt6 ${QT_MIN_VERSION} COMPONENTS Widgets QUIET)
+        if(NOT Qt6_FOUND)
+            message(FATAL_ERROR
+                "Qt6 was not found. Install Qt Widgets or set Qt6_DIR/CMAKE_PREFIX_PATH.")
+        endif()
     endif()
+endif()
+
+if(NOT WIN32 AND (BUILD_LAUNCHER OR BUILD_INSTALLER))
+    if(NOT PKG_CONFIG_EXECUTABLE)
+        set(_PYAPPEXEC_PKGCONF_HINTS)
+        if(_PYAPPEXEC_VCPKG_ROOT AND _PYAPPEXEC_VCPKG_TRIPLET)
+            list(APPEND _PYAPPEXEC_PKGCONF_HINTS
+                "${_PYAPPEXEC_VCPKG_PREFIX}/tools/pkgconf"
+                "${_PYAPPEXEC_VCPKG_ROOT}/downloads/tools/pkgconf/${_PYAPPEXEC_VCPKG_TRIPLET}"
+            )
+        endif()
+        find_program(PKG_CONFIG_EXECUTABLE
+            NAMES pkgconf pkg-config
+            HINTS ${_PYAPPEXEC_PKGCONF_HINTS}
+        )
+    endif()
+
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 endif()
 
 if(BUILD_LAUNCHER OR BUILD_INSTALLER)
@@ -165,8 +185,14 @@ if(BUILD_LAUNCHER OR BUILD_INSTALLER)
         lib/INIReader.cpp
         lib/SpecConfig.cpp
         lib/AppPaths.cpp
+        lib/FileUtils.cpp
     )
     target_include_directories(pyappexec_config PUBLIC include)
+    if(WIN32)
+        target_link_libraries(pyappexec_config PUBLIC bcrypt)
+    else()
+        target_link_libraries(pyappexec_config PUBLIC PkgConfig::GIO)
+    endif()
     set_target_properties(pyappexec_config PROPERTIES AUTOMOC OFF AUTORCC OFF)
 endif()
 
@@ -183,48 +209,40 @@ if(BUILD_LAUNCHER)
     endif()
     find_package(Threads REQUIRED)
 
-    if(NOT PKG_CONFIG_EXECUTABLE)
-        set(_PYAPPEXEC_PKGCONF_HINTS)
-        if(_PYAPPEXEC_VCPKG_ROOT AND _PYAPPEXEC_VCPKG_TRIPLET)
-            list(APPEND _PYAPPEXEC_PKGCONF_HINTS
-                "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/tools/pkgconf"
-                "${_PYAPPEXEC_VCPKG_ROOT}/downloads/tools/pkgconf/${_PYAPPEXEC_VCPKG_TRIPLET}"
-            )
-        endif()
-        find_program(PKG_CONFIG_EXECUTABLE
-            NAMES pkgconf pkg-config
-            HINTS ${_PYAPPEXEC_PKGCONF_HINTS}
-        )
-    endif()
-
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
-
-    set(RESOURCE_XML ${CMAKE_CURRENT_SOURCE_DIR}/resources/resources.xml)
-    set(GENERATED_RESOURCE_C ${CMAKE_CURRENT_BINARY_DIR}/resources.c)
-
-    set(_PYAPPEXEC_RESOURCE_SOURCE "${GENERATED_RESOURCE_C}")
-    set(_PYAPPEXEC_GLIB_TOOL_DIRS)
-    if(_PYAPPEXEC_VCPKG_ROOT AND _PYAPPEXEC_VCPKG_TRIPLET)
-        list(APPEND _PYAPPEXEC_GLIB_TOOL_DIRS "${_PYAPPEXEC_VCPKG_ROOT}/installed/${_PYAPPEXEC_VCPKG_TRIPLET}/tools/glib")
-    endif()
-    find_program(GLIB_COMPILE_RESOURCES glib-compile-resources HINTS ${_PYAPPEXEC_GLIB_TOOL_DIRS})
-
-    if(GLIB_COMPILE_RESOURCES)
-        add_custom_command(
-            OUTPUT ${GENERATED_RESOURCE_C}
-            COMMAND ${GLIB_COMPILE_RESOURCES}
-                    --target=${GENERATED_RESOURCE_C}
-                    --generate-source
-                    resources.xml
-            DEPENDS ${RESOURCE_XML} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/get_python_version.py
-            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/resources
-            COMMENT "Generating GResource source from ${RESOURCE_XML}"
-        )
-        set_source_files_properties(${GENERATED_RESOURCE_C} PROPERTIES GENERATED TRUE)
+    set(LAUNCHER_RESOURCES "")
+    if(WIN32)
+        configure_file(${CMAKE_SOURCE_DIR}/resources/win/launcher_resources.rc.in
+                       ${CMAKE_BINARY_DIR}/launcher_resources.rc @ONLY)
+        set(LAUNCHER_RESOURCES "${CMAKE_BINARY_DIR}/launcher_resources.rc")
+        set_source_files_properties("${LAUNCHER_RESOURCES}" PROPERTIES
+            OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/get_python_version.py")
     else()
-        message(STATUS "glib-compile-resources not found; using pre-generated resources/resources.c")
-        set(_PYAPPEXEC_RESOURCE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/resources/resources.c")
+        set(RESOURCE_XML ${CMAKE_CURRENT_SOURCE_DIR}/resources/resources.xml)
+        set(GENERATED_RESOURCE_C ${CMAKE_CURRENT_BINARY_DIR}/resources.c)
+
+        set(_PYAPPEXEC_RESOURCE_SOURCE "${GENERATED_RESOURCE_C}")
+        set(_PYAPPEXEC_GLIB_TOOL_DIRS)
+        if(_PYAPPEXEC_VCPKG_ROOT AND _PYAPPEXEC_VCPKG_TRIPLET)
+            list(APPEND _PYAPPEXEC_GLIB_TOOL_DIRS "${_PYAPPEXEC_VCPKG_PREFIX}/tools/glib")
+        endif()
+        find_program(GLIB_COMPILE_RESOURCES glib-compile-resources HINTS ${_PYAPPEXEC_GLIB_TOOL_DIRS})
+
+        if(GLIB_COMPILE_RESOURCES)
+            add_custom_command(
+                OUTPUT ${GENERATED_RESOURCE_C}
+                COMMAND ${GLIB_COMPILE_RESOURCES}
+                        --target=${GENERATED_RESOURCE_C}
+                        --generate-source
+                        resources.xml
+                DEPENDS ${RESOURCE_XML} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/get_python_version.py
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/resources
+                COMMENT "Generating GResource source from ${RESOURCE_XML}"
+            )
+            set_source_files_properties(${GENERATED_RESOURCE_C} PROPERTIES GENERATED TRUE)
+        else()
+            message(STATUS "glib-compile-resources not found; using pre-generated resources/resources.c")
+            set(_PYAPPEXEC_RESOURCE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/resources/resources.c")
+        endif()
     endif()
 
     set(SOURCES
@@ -244,10 +262,12 @@ if(BUILD_LAUNCHER)
     target_include_directories(pyappexec_core PUBLIC include)
     set_target_properties(pyappexec_core PROPERTIES AUTOMOC OFF AUTORCC OFF)
     target_link_libraries(pyappexec_core PUBLIC
-        pyappexec_config PkgConfig::GIO Boost::boost Boost::filesystem
+        pyappexec_config Boost::boost Boost::filesystem
         spdlog::spdlog CURL::libcurl LibArchive::LibArchive Threads::Threads)
     if(WIN32)
         target_link_libraries(pyappexec_core PUBLIC shell32)
+    else()
+        target_link_libraries(pyappexec_core PUBLIC PkgConfig::GIO)
     endif()
 
     set(LAUNCHER_ICON "")
@@ -256,19 +276,21 @@ if(BUILD_LAUNCHER)
         set(LAUNCHER_ICON ${CMAKE_BINARY_DIR}/appicon.rc)
     endif()
 
-    set(PYAPPEXEC_GUI_SOURCES
-        main.cpp
-        lib/Launcher.cpp
-        gui/MainWindow.cpp
-        gui/GuiRunner.cpp
-        include/gui/MainWindow.hpp
-        resources/qt_resources.qrc
-        ${LAUNCHER_ICON}
-    )
+    set(PYAPPEXEC_GUI_SOURCES main.cpp lib/Launcher.cpp ${LAUNCHER_ICON} ${LAUNCHER_RESOURCES})
+    if(WIN32)
+        list(APPEND PYAPPEXEC_GUI_SOURCES gui/win32/GuiRunner.cpp)
+    else()
+        list(APPEND PYAPPEXEC_GUI_SOURCES
+            gui/MainWindow.cpp
+            gui/GuiRunner.cpp
+            include/gui/MainWindow.hpp
+            resources/qt_resources.qrc)
+    endif()
 
     set(PYAPPEXEC_CLI_SOURCES
         main_cli.cpp
         ${LAUNCHER_ICON}
+        ${LAUNCHER_RESOURCES}
     )
 
     add_executable(pyappexec_cli ${PYAPPEXEC_CLI_SOURCES})
@@ -279,10 +301,11 @@ if(BUILD_LAUNCHER)
     if(BUILD_GUI_LAUNCHER)
         add_executable(pyappexec ${PYAPPEXEC_GUI_SOURCES})
         set_common_runtime_output(pyappexec)
-        target_link_libraries(pyappexec PRIVATE pyappexec_core Qt6::Widgets)
+        target_link_libraries(pyappexec PRIVATE pyappexec_core)
         if(WIN32)
-            set_target_properties(pyappexec PROPERTIES WIN32_EXECUTABLE TRUE)
-            copy_windows_platform_plugin(pyappexec)
+            configure_native_gui(pyappexec)
+        else()
+            target_link_libraries(pyappexec PRIVATE Qt6::Widgets)
         endif()
     endif()
 endif()

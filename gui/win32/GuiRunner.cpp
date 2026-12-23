@@ -1,0 +1,455 @@
+#include "gui/GuiRunner.hpp"
+#include "gui/win32/NativeWindow.hpp"
+#include "ConfigLoader.hpp"
+#include "WindowsCommandLine.hpp"
+#include "WindowsProcess.hpp"
+
+#include <commctrl.h>
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+namespace {
+using win32ui::wide;
+
+using win32process::Handle;
+using win32process::ProcessAttributes;
+using win32process::processError;
+
+struct Pipe {
+    Handle read;
+    Handle write;
+};
+
+Pipe createPipe()
+{
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    HANDLE reader = nullptr;
+    HANDLE writer = nullptr;
+    if (!CreatePipe(&reader, &writer, &security, 0)) {
+        processError("Creating a launcher output pipe");
+    }
+    Pipe pipe{Handle(reader), Handle(writer)};
+    if (!SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0)) {
+        processError("Configuring a launcher output pipe");
+    }
+    return pipe;
+}
+
+class WorkerProcess {
+public:
+    ~WorkerProcess() { stop(); }
+
+    void start(const std::vector<std::wstring>& arguments)
+    {
+        auto output = createPipe();
+        auto errors = createPipe();
+        SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+        Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!input) {
+            processError("Opening launcher standard input");
+        }
+
+        std::array<HANDLE, 3> inherited{input.get(), output.write.get(), errors.write.get()};
+        ProcessAttributes attributes;
+        attributes.inheritHandles(inherited.data(), inherited.size());
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = input.get();
+        startup.StartupInfo.hStdOutput = output.write.get();
+        startup.StartupInfo.hStdError = errors.write.get();
+        startup.lpAttributeList = attributes.get();
+
+        const auto program = win32ui::executablePath();
+        std::wstring command = WindowsCommandLine::quoteWindowsArgument(program.wstring());
+        for (const auto& argument : arguments) {
+            command += L" " + WindowsCommandLine::quoteWindowsArgument(argument);
+        }
+
+        PROCESS_INFORMATION information{};
+        if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE,
+                            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                            nullptr, nullptr, &startup.StartupInfo, &information)) {
+            processError("Starting the launcher worker");
+        }
+        process_.reset(information.hProcess);
+        Handle thread(information.hThread);
+
+        // Keep the worker and its children together for cancellation.
+        job_.reset(CreateJobObjectW(nullptr, nullptr));
+        if (job_) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(job_.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+                !AssignProcessToJobObject(job_.get(), process_.get())) {
+                job_.reset();
+            }
+        }
+        if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
+            const auto error = GetLastError();
+            stop();
+            throw std::system_error(static_cast<int>(error), std::system_category(), "Starting the launcher worker");
+        }
+        output_ = std::move(output.read);
+        errors_ = std::move(errors.read);
+    }
+
+    std::string readStdout() { return readAvailable(output_); }
+    std::string readStderr() { return readAvailable(errors_); }
+
+    std::optional<DWORD> exitCode() const
+    {
+        if (!process_) {
+            return std::nullopt;
+        }
+        const DWORD state = WaitForSingleObject(process_.get(), 0);
+        if (state == WAIT_FAILED) {
+            processError("Checking the launcher worker");
+        }
+        if (state == WAIT_OBJECT_0) {
+            DWORD code = 1;
+            if (GetExitCodeProcess(process_.get(), &code)) {
+                return code;
+            }
+            return 1;
+        }
+        return std::nullopt;
+    }
+
+    void stop() noexcept
+    {
+        const DWORD state = process_ ? WaitForSingleObject(process_.get(), 0) : WAIT_FAILED;
+        if (state == WAIT_TIMEOUT) {
+            if (!job_ || !TerminateJobObject(job_.get(), 1)) {
+                TerminateProcess(process_.get(), 1);
+            }
+            WaitForSingleObject(process_.get(), 3000);
+        } else if (state == WAIT_OBJECT_0 && job_) {
+            // A successfully completed worker may have started independent
+            // application processes. Let them keep running after the setup UI closes.
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            SetInformationJobObject(job_.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+        }
+        process_.reset();
+        job_.reset();
+        output_.reset();
+        errors_.reset();
+    }
+
+private:
+    static std::string readAvailable(Handle& pipe)
+    {
+        std::array<char, 16384> buffer{};
+        std::string result;
+        // Bound each pass so continuous output cannot starve the window's message loop.
+        constexpr std::size_t budget = 65536;
+        while (pipe && result.size() < budget) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(pipe.get(), nullptr, 0, nullptr, &available, nullptr)) {
+                const auto error = GetLastError();
+                if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) {
+                    pipe.reset();
+                    break;
+                }
+                processError("Reading launcher output");
+            }
+            if (available == 0) {
+                break;
+            }
+            const auto requested = static_cast<DWORD>(std::min<std::size_t>({available, buffer.size(), budget - result.size()}));
+            DWORD count = 0;
+            if (!ReadFile(pipe.get(), buffer.data(), requested, &count, nullptr)) {
+                const auto error = GetLastError();
+                if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) {
+                    pipe.reset();
+                    break;
+                }
+                processError("Reading launcher output");
+            }
+            if (count == 0) {
+                break;
+            }
+            result.append(buffer.data(), count);
+        }
+        return result;
+    }
+
+    Handle process_;
+    Handle job_;
+    Handle output_;
+    Handle errors_;
+};
+
+std::string completeUtf8(std::string& pending, std::string_view data, bool final)
+{
+    pending.append(data);
+    std::size_t length = pending.size();
+    if (!final && length > 0) {
+        // Retain an unfinished UTF-8 character for the next pipe read.
+        std::size_t lead = length - 1;
+        while (lead > 0 && length - lead < 4 &&
+               (static_cast<unsigned char>(pending[lead]) & 0xc0) == 0x80) {
+            --lead;
+        }
+        const auto byte = static_cast<unsigned char>(pending[lead]);
+        std::size_t expected = 1;
+        if ((byte & 0xe0) == 0xc0) {
+            expected = 2;
+        } else if ((byte & 0xf0) == 0xe0) {
+            expected = 3;
+        } else if ((byte & 0xf8) == 0xf0) {
+            expected = 4;
+        }
+        if (length - lead < expected) {
+            length = lead;
+        }
+    }
+    std::string complete = pending.substr(0, length);
+    pending.erase(0, length);
+    return complete;
+}
+
+class LauncherWindow final : public win32ui::Window {
+public:
+    LauncherWindow(const std::vector<std::string>& forwardedArgs,
+                   std::filesystem::path configPath,
+                   std::filesystem::path preferencePath,
+                   std::string appName,
+                   bool autoSuppress)
+        : configPath_(std::move(configPath)), preferencePath_(std::move(preferencePath)),
+          appName_(appName.empty() ? L"PyAppExec" : wide(appName)), autoSuppress_(autoSuppress)
+    {
+        arguments_ = {L"--gui-worker", L"--no-gui", L"--config", configPath_.wstring(), L"--"};
+        for (const auto& argument : forwardedArgs) {
+            arguments_.push_back(wide(argument));
+        }
+    }
+
+    int run()
+    {
+        return Window::run(L"PyAppExec.Launcher", appName_ + L" (via PyAppExec)", 700, 510, 560, 380);
+    }
+
+private:
+    void createControls() override
+    {
+        const auto menu = CreateMenu();
+        const auto help = CreatePopupMenu();
+        AppendMenuW(help, MF_STRING, aboutId, L"&About PyAppExec");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"&Help");
+        SetMenu(handle(), menu);
+
+        heading_ = addControl(L"STATIC", appName_, SS_LEFT | SS_NOPREFIX, 0, 0, Font::Heading);
+        status_ = addControl(L"STATIC", L"Preparing Python environment...", SS_LEFT | SS_NOPREFIX);
+        progress_ = addControl(PROGRESS_CLASSW, L"", PBS_MARQUEE);
+        details_ = addControl(L"STATIC", L"Setup output", SS_LEFT);
+        log_ = addControl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP,
+                          0, WS_EX_CLIENTEDGE, Font::Monospace);
+        SendMessageW(log_, EM_SETLIMITTEXT, 2000000, 0);
+        hide_ = addControl(L"BUTTON", L"Hide GUI after successful runs", BS_AUTOCHECKBOX | WS_TABSTOP);
+        close_ = addControl(L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+        EnableWindow(hide_, FALSE);
+        EnableWindow(close_, FALSE);
+    }
+
+    void layout(int width, int height) override
+    {
+        constexpr int margin = 24;
+        const int content = width - 2 * margin;
+        place(heading_, margin, 20, content, 34);
+        place(status_, margin, 60, content, 24);
+        place(progress_, margin, 94, content, 12);
+        place(details_, margin, 126, content, 22);
+        place(log_, margin, 152, content, height - 152 - 76);
+        place(hide_, margin, height - 52, content - 130, 32);
+        place(close_, width - margin - 110, height - 52, 110, 32);
+    }
+
+    void onShown() override
+    {
+        const auto logPath = configPath_.parent_path() / ".pyappexec_gui.log";
+        logFile_.open(logPath, std::ios::binary | std::ios::trunc);
+        if (!logFile_) {
+            std::error_code error;
+            const auto stateDirectory = preferencePath_.parent_path();
+            std::filesystem::create_directories(stateDirectory, error);
+            logFile_.clear();
+            logFile_.open(stateDirectory / ".pyappexec_gui.log", std::ios::binary | std::ios::trunc);
+            if (!logFile_) {
+                win32ui::appendLog(log_, L"Unable to open the GUI log file.\n");
+            }
+        }
+
+        try {
+            worker_.start(arguments_);
+            running_ = true;
+            SendMessageW(progress_, PBM_SETMARQUEE, TRUE, 30);
+            if (!SetTimer(handle(), workerTimer, 50, nullptr)) {
+                processError("Starting the launcher progress timer");
+            }
+        } catch (const std::exception& error) {
+            worker_.stop();
+            appendOutput(error.what(), true, true);
+            finish(1, L"Unable to start the launcher process.");
+        }
+    }
+
+    void appendOutput(std::string_view bytes, bool error, bool final = false)
+    {
+        auto& pending = error ? stderrPending_ : stdoutPending_;
+        const auto complete = completeUtf8(pending, bytes, final);
+        if (complete.empty()) {
+            return;
+        }
+        std::wstring output = wide(complete);
+        if (error) {
+            output = L"[stderr] " + output;
+        }
+        if (logFile_.is_open()) {
+            const auto payload = win32ui::utf8(output);
+            logFile_.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            logFile_.flush();
+        }
+        win32ui::appendLog(log_, output);
+    }
+
+    void pollWorker()
+    {
+        try {
+            appendOutput(worker_.readStdout(), false);
+            appendOutput(worker_.readStderr(), true);
+            if (const auto code = worker_.exitCode()) {
+                appendOutput(worker_.readStdout(), false, true);
+                appendOutput(worker_.readStderr(), true, true);
+                worker_.stop();
+                finish(*code);
+            }
+        } catch (const std::exception& error) {
+            worker_.stop();
+            appendOutput(error.what(), true, true);
+            finish(1, L"Unable to read the launcher process output.");
+        }
+    }
+
+    void finish(DWORD code, const std::wstring& error = {})
+    {
+        KillTimer(handle(), workerTimer);
+        running_ = false;
+        completedSuccessfully_ = code == 0;
+        setResult(code <= static_cast<DWORD>(std::numeric_limits<int>::max()) ? static_cast<int>(code) : 1);
+        SendMessageW(progress_, PBM_SETMARQUEE, FALSE, 0);
+        SetWindowLongPtrW(progress_, GWL_STYLE, GetWindowLongPtrW(progress_, GWL_STYLE) & ~PBS_MARQUEE);
+        SendMessageW(progress_, PBM_SETRANGE32, 0, 100);
+        SendMessageW(progress_, PBM_SETPOS, completedSuccessfully_ ? 100 : 0, 0);
+        EnableWindow(close_, TRUE);
+        if (completedSuccessfully_) {
+            SetWindowTextW(status_, L"Completed successfully");
+            EnableWindow(hide_, TRUE);
+            win32ui::setChecked(hide_, autoSuppress_);
+        } else {
+            SendMessageW(progress_, PBM_SETSTATE, PBST_ERROR, 0);
+            const auto status = L"Setup failed (exit code " + std::to_wstring(code) + L")";
+            SetWindowTextW(status_, status.c_str());
+            ConfigLoader::writeGuiPreference(preferencePath_, false);
+            if (!confirmingClose_) {
+                win32ui::showMessage(handle(), appName_, error.empty() ? L"The launcher encountered an error." : error,
+                                     L"Review the setup output for details.", true);
+            }
+        }
+        SetFocus(close_);
+    }
+
+    void requestClose()
+    {
+        if (confirmingClose_) {
+            return;
+        }
+        if (running_) {
+            confirmingClose_ = true;
+            const bool stop = win32ui::confirm(handle(), appName_, L"Stop the launcher?",
+                                                L"The setup or Python application is still running.");
+            confirmingClose_ = false;
+            if (!stop) {
+                return;
+            }
+            if (running_) {
+                KillTimer(handle(), workerTimer);
+                worker_.stop();
+                running_ = false;
+                setResult(1);
+            }
+        }
+        if (completedSuccessfully_) {
+            ConfigLoader::writeGuiPreference(preferencePath_, win32ui::checked(hide_));
+        }
+        DestroyWindow(handle());
+    }
+
+    LRESULT onMessage(UINT message, WPARAM wParam, LPARAM lParam) override
+    {
+        if (message == WM_TIMER && wParam == workerTimer && running_) {
+            pollWorker();
+            return 0;
+        }
+        if (message == WM_COMMAND) {
+            switch (LOWORD(wParam)) {
+                case IDOK:
+                case IDCANCEL:
+                    requestClose();
+                    return 0;
+                case aboutId:
+                    win32ui::showAbout(handle(), L"About PyAppExec",
+                        L"PyAppExec prepares Python interpreters, virtual environments and external tools for your application.");
+                    return 0;
+                default:
+                    break;
+            }
+        }
+        if (message == WM_CLOSE) {
+            requestClose();
+            return 0;
+        }
+        return Window::onMessage(message, wParam, lParam);
+    }
+
+    static constexpr UINT_PTR workerTimer = 1;
+    static constexpr int aboutId = 100;
+    std::filesystem::path configPath_;
+    std::filesystem::path preferencePath_;
+    std::wstring appName_;
+    bool autoSuppress_;
+    std::vector<std::wstring> arguments_;
+    WorkerProcess worker_;
+    std::ofstream logFile_;
+    std::string stdoutPending_;
+    std::string stderrPending_;
+    bool running_{false};
+    bool completedSuccessfully_{false};
+    bool confirmingClose_{false};
+    HWND heading_{nullptr};
+    HWND status_{nullptr};
+    HWND progress_{nullptr};
+    HWND details_{nullptr};
+    HWND log_{nullptr};
+    HWND hide_{nullptr};
+    HWND close_{nullptr};
+};
+
+} // namespace
+
+int runGuiApplication(int, char**, const std::vector<std::string>& forwardedArgs,
+                      const std::filesystem::path& configPath,
+                      const std::filesystem::path& guiStatePath,
+                      const std::string& appDisplayName, bool autoSuppressAfterSuccess)
+{
+    return LauncherWindow(forwardedArgs, configPath, guiStatePath, appDisplayName,
+                          autoSuppressAfterSuccess).run();
+}

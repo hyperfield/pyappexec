@@ -1,30 +1,36 @@
 #ifndef INSTALLER_SETTINGSMODEL_HPP
 #define INSTALLER_SETTINGSMODEL_HPP
 
-#include <QString>
+#include <string>
+#include <string_view>
 
 namespace installer {
 
+std::string trimText(std::string_view value);
+std::string lowerAscii(std::string value);
+std::string generateAppId();
+bool isValidAppId(std::string_view id);
+
 struct SettingsModel
 {
-    QString projectPath;
-    QString appName;
-    QString executableName;
-    QString iconPath;
-    QString appId;
+    std::string projectPath;
+    std::string appName;
+    std::string executableName;
+    std::string iconPath;
+    std::string appId;
     bool hideGuiAfterSuccess{false};
     bool copyCliOnly{false};
     bool bundleProject{false};
 
-    QString executableFileName() const;
-    QString launcherArtifactName() const;
+    std::string executableFileName() const;
+    std::string launcherArtifactName() const;
     bool hasSafeExecutableName() const;
-#ifdef Q_OS_MAC
-    QString bundleName() const;
+#ifdef __APPLE__
+    std::string bundleName() const;
 #endif
 
 private:
-    QString normalizedExecutableStem() const;
+    std::string normalizedExecutableStem() const;
 };
 
 } // namespace installer

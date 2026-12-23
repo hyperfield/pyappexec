@@ -8,32 +8,38 @@
 #include <iostream>
 
 #ifdef _WIN32
+#include "gui/win32/NativeWindow.hpp"
 #include <windows.h>
 #include <cstdio>
 #endif
 
 namespace {
 
-void attachConsole()
+bool attachConsole()
 {
 #ifdef _WIN32
-    // Keep the handles provided by QProcess, a shell pipeline, or redirection.
-    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (out && out != INVALID_HANDLE_VALUE && GetFileType(out) != FILE_TYPE_UNKNOWN) {
-        return;
+    // Keep the handles provided by the GUI worker, a shell pipeline, or redirection.
+    const auto hasOutput = [](DWORD stream) {
+        const HANDLE handle = GetStdHandle(stream);
+        return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+    };
+    if (hasOutput(STD_OUTPUT_HANDLE) || hasOutput(STD_ERROR_HANDLE)) {
+        return true;
     }
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        FILE* stream = nullptr;
-        freopen_s(&stream, "CONOUT$", "w", stdout);
-        freopen_s(&stream, "CONOUT$", "w", stderr);
-        freopen_s(&stream, "CONIN$", "r", stdin);
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
+        return false;
     }
+    FILE* stream = nullptr;
+    freopen_s(&stream, "CONOUT$", "w", stdout);
+    freopen_s(&stream, "CONOUT$", "w", stderr);
+    freopen_s(&stream, "CONIN$", "r", stdin);
 #endif
+    return true;
 }
 
 } // namespace
 
-int main(int argc, char** argv)
+static int launcherMain(int argc, char** argv)
 {
     CliOptions options;
     try {
@@ -54,18 +60,31 @@ int main(int argc, char** argv)
             return 0;
         }
         Logger::initialize();
-        ConfigLoader loader(options, ConfigLoader::executableDirectory(argv[0]));
+        ConfigLoader loader(options, ConfigLoader::executableDirectory(argc > 0 ? argv[0] : nullptr));
         const auto config = loader.load();
         LoggerConfigurator(config).apply(options.guiWorker);
         return Launcher().run(options, config, loader, argc, argv);
     } catch (const std::exception& error) {
-        attachConsole();
+        [[maybe_unused]] const bool hasConsoleOutput = attachConsole();
         std::cerr << "PyAppExec: " << error.what() << '\n';
 #ifdef _WIN32
-        if (!options.forceCli) {
-            MessageBoxA(nullptr, error.what(), "PyAppExec error", MB_OK | MB_ICONERROR);
+        if (!options.forceCli && !hasConsoleOutput) {
+            MessageBoxW(nullptr, win32ui::wide(error.what()).c_str(), L"PyAppExec error", MB_OK | MB_ICONERROR);
         }
 #endif
         return 1;
     }
 }
+
+#ifdef _WIN32
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+{
+    // CliParser reads the Unicode Windows command line directly.
+    return launcherMain(0, nullptr);
+}
+#else
+int main(int argc, char** argv)
+{
+    return launcherMain(argc, argv);
+}
+#endif

@@ -8,6 +8,8 @@
 #include "SpecConfig.hpp"
 
 #include <QCheckBox>
+#include <QCoreApplication>
+#include <QFile>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
@@ -16,10 +18,6 @@
 #include <QMessageBox>
 #include <QMenu>
 #include <QMenuBar>
-#include <QRandomGenerator>
-#include <QRegularExpression>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QPushButton>
 #include <QPixmap>
 #include <QTextEdit>
@@ -30,22 +28,9 @@ namespace installer {
 
 namespace {
 
-QString generateAppId(int length = 10)
+BinaryPackager makePackager()
 {
-    static const QString alphabet = QStringLiteral("ABCDEFGHJKLMNPQRSTUVWXYZ0123456789");
-    QString id;
-    id.reserve(length);
-    for (int i = 0; i < length; ++i) {
-        const int idx = QRandomGenerator::global()->bounded(alphabet.size());
-        id.append(alphabet.at(idx));
-    }
-    return id;
-}
-
-bool isValidAppId(const QString& id)
-{
-    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9]{6,20}$"));
-    return re.match(id).hasMatch();
+    return BinaryPackager(AppPaths::fromUtf8(QCoreApplication::applicationDirPath().toStdString()));
 }
 
 } // namespace
@@ -102,7 +87,7 @@ InstallerWindow::InstallerWindow(QWidget* parent) : QMainWindow(parent)
     BrowseRow appIdRow = createBrowseRow(tr("App ID (6-20 letters/numbers):"), central);
     appIdEdit_ = appIdRow.lineEdit;
     appIdRow.browseButton->hide();
-    appIdEdit_->setText(generateAppId());
+    appIdEdit_->setText(QString::fromStdString(generateAppId()));
     layout->addWidget(appIdRow.container);
 
 #if defined(Q_OS_MAC)
@@ -182,24 +167,22 @@ void InstallerWindow::refreshInspection()
         return;
     }
     inspectedProject_ = project;
-    lastInspection_ = inspector_.inspect(project);
+    lastInspection_ = inspector_.inspect(project.toStdString());
     appNameEdit_->clear();
     executableNameEdit_->clear();
-    entryPointEdit_->setText(lastInspection_.suggestedExecPath);
-    requirementsEdit_->setText(lastInspection_.suggestedRequirementsPath);
-    appIdEdit_->setText(generateAppId());
+    entryPointEdit_->setText(QString::fromStdString(lastInspection_.suggestedExecPath));
+    requirementsEdit_->setText(QString::fromStdString(lastInspection_.suggestedRequirementsPath));
+    appIdEdit_->setText(QString::fromStdString(generateAppId()));
     hideGuiCheck_->setChecked(false);
-    if (!lastInspection_.suggestedAppName.isEmpty()) {
-        appNameEdit_->setText(lastInspection_.suggestedAppName);
+    if (!lastInspection_.suggestedAppName.empty()) {
+        appNameEdit_->setText(QString::fromStdString(lastInspection_.suggestedAppName));
     }
-    if (!lastInspection_.suggestedAppName.isEmpty()) {
-        executableNameEdit_->setText(lastInspection_.suggestedAppName.isEmpty()
-            ? QStringLiteral("pyappexec")
-            : lastInspection_.suggestedAppName.toLower());
+    if (!lastInspection_.suggestedAppName.empty()) {
+        executableNameEdit_->setText(QString::fromStdString(lastInspection_.suggestedAppName).toLower());
     }
 
-    for (const QString& note : lastInspection_.notes) {
-        logMessage(note);
+    for (const std::string& note : lastInspection_.notes) {
+        logMessage(QString::fromStdString(note));
     }
 
     const QString iniPath = QDir(projectPathEdit_->text()).filePath(QStringLiteral("pyappexec.ini"));
@@ -253,12 +236,13 @@ void InstallerWindow::refreshInspection()
         }
     }
 
-    QFile manifest(QDir(project).filePath(QStringLiteral(".pyappexec-install.json")));
-    if (manifest.open(QIODevice::ReadOnly)) {
-        const auto value = QJsonDocument::fromJson(manifest.readAll()).object().value("launcher").toString();
-        if (!value.isEmpty()) {
-            executableNameEdit_->setText(value);
+    try {
+        const auto launcher = makePackager().installedLauncher(project.toStdString());
+        if (!launcher.empty()) {
+            executableNameEdit_->setText(QString::fromStdString(launcher));
         }
+    } catch (const std::exception& error) {
+        logMessage(QString::fromUtf8(error.what()));
     }
 
     updateActionButtons();
@@ -267,12 +251,12 @@ void InstallerWindow::refreshInspection()
 SettingsModel InstallerWindow::gatherSettings() const
 {
     SettingsModel settings;
-    settings.projectPath = projectPathEdit_->text().trimmed();
-    settings.appName = appNameEdit_->text().trimmed();
-    settings.executableName = executableNameEdit_->text().trimmed();
-    settings.appId = appIdEdit_->text().trimmed();
+    settings.projectPath = projectPathEdit_->text().trimmed().toStdString();
+    settings.appName = appNameEdit_->text().trimmed().toStdString();
+    settings.executableName = executableNameEdit_->text().trimmed().toStdString();
+    settings.appId = appIdEdit_->text().trimmed().toStdString();
     if (iconPathEdit_) {
-        settings.iconPath = iconPathEdit_->text().trimmed();
+        settings.iconPath = iconPathEdit_->text().trimmed().toStdString();
     }
     settings.hideGuiAfterSuccess = hideGuiCheck_->isChecked();
     if (copyCliOnlyCheck_) {
@@ -285,7 +269,7 @@ void InstallerWindow::handleInstall()
 {
     refreshInspection();
     SettingsModel settings = gatherSettings();
-    if (!QFileInfo(settings.projectPath).isDir()) {
+    if (!QFileInfo(QString::fromStdString(settings.projectPath)).isDir()) {
         QMessageBox::warning(this, tr("Missing information"), tr("Select a Python project directory."));
         return;
     }
@@ -294,10 +278,10 @@ void InstallerWindow::handleInstall()
         return;
     }
 
-    if (settings.appId.isEmpty()) {
+    if (settings.appId.empty()) {
         settings.appId = generateAppId();
-        appIdEdit_->setText(settings.appId);
-        logMessage(tr("App ID was empty; generated %1").arg(settings.appId));
+        appIdEdit_->setText(QString::fromStdString(settings.appId));
+        logMessage(tr("App ID was empty; generated %1").arg(QString::fromStdString(settings.appId)));
     }
 
     if (!isValidAppId(settings.appId)) {
@@ -308,7 +292,7 @@ void InstallerWindow::handleInstall()
         return;
     }
 #if defined(Q_OS_MAC)
-    if (!settings.iconPath.isEmpty() && !QFileInfo::exists(settings.iconPath)) {
+    if (!settings.iconPath.empty() && !QFileInfo::exists(QString::fromStdString(settings.iconPath))) {
         QMessageBox::warning(this,
                              tr("Invalid icon"),
                              tr("The selected icon path does not exist. Please pick a valid file or leave the field blank."));
@@ -317,27 +301,27 @@ void InstallerWindow::handleInstall()
 #endif
 
     InspectionResult inspection = inspector_.inspect(settings.projectPath);
-    inspection.suggestedExecPath = entryPointEdit_->text().trimmed();
-    inspection.suggestedRequirementsPath = requirementsEdit_->text().trimmed();
-    const QDir project(settings.projectPath);
-    if (inspection.suggestedExecPath.isEmpty() ||
-        !QFileInfo(project.filePath(inspection.suggestedExecPath)).isFile()) {
+    inspection.suggestedExecPath = entryPointEdit_->text().trimmed().toStdString();
+    inspection.suggestedRequirementsPath = requirementsEdit_->text().trimmed().toStdString();
+    const QDir project(QString::fromStdString(settings.projectPath));
+    if (inspection.suggestedExecPath.empty() ||
+        !QFileInfo(project.filePath(QString::fromStdString(inspection.suggestedExecPath))).isFile()) {
         QMessageBox::warning(this, tr("Missing entry point"), tr("Specify an existing Python entry script."));
         return;
     }
-    if (!inspection.suggestedRequirementsPath.isEmpty() &&
-        !QFileInfo(project.filePath(inspection.suggestedRequirementsPath)).isFile()) {
+    if (!inspection.suggestedRequirementsPath.empty() &&
+        !QFileInfo(project.filePath(QString::fromStdString(inspection.suggestedRequirementsPath))).isFile()) {
         QMessageBox::warning(this, tr("Missing requirements file"), tr("Choose an existing requirements file or leave the field empty."));
         return;
     }
     IniTemplate iniTemplate;
-    const QString iniContents = iniTemplate.generate(settings, inspection);
+    const std::string iniContents = iniTemplate.generate(settings, inspection);
 
-    BinaryPackager packager;
-    QString createdIni;
-    QString error;
+    auto packager = makePackager();
+    std::string createdIni;
+    std::string error;
 
-    const QString iniPath = QDir(settings.projectPath).filePath(QStringLiteral("pyappexec.ini"));
+    const QString iniPath = QDir(QString::fromStdString(settings.projectPath)).filePath(QStringLiteral("pyappexec.ini"));
     if (QFileInfo::exists(iniPath)) {
         const auto response = QMessageBox::question(
             this,
@@ -352,18 +336,18 @@ void InstallerWindow::handleInstall()
     }
 
     if (!packager.install(settings, iniContents, &createdIni, &error, /*createBundle=*/false, /*writeIni=*/true)) {
-        QMessageBox::critical(this, tr("Install failed"), error.isEmpty() ? tr("Unknown error.") : error);
+        QMessageBox::critical(this, tr("Install failed"), error.empty() ? tr("Unknown error.") : QString::fromStdString(error));
         return;
     }
 
-    logMessage(tr("Generated %1").arg(createdIni));
-    logMessage(tr("Copied launcher as %1").arg(settings.launcherArtifactName()));
+    logMessage(tr("Generated %1").arg(QString::fromStdString(createdIni)));
+    logMessage(tr("Copied launcher as %1").arg(QString::fromStdString(settings.launcherArtifactName())));
     if (settings.copyCliOnly) {
         logMessage(tr("CLI-only mode: using the command-line launcher."));
     }
 
-    QDesktopServices::openUrl(QUrl::fromLocalFile(createdIni));
-    QMessageBox::information(this, tr("Success"), tr("PyAppExec was installed for %1").arg(settings.appName));
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(createdIni)));
+    QMessageBox::information(this, tr("Success"), tr("PyAppExec was installed for %1").arg(QString::fromStdString(settings.appName)));
     updateActionButtons();
 }
 
@@ -371,7 +355,7 @@ void InstallerWindow::handleUninstall()
 {
     refreshInspection();
     SettingsModel settings = gatherSettings();
-    if (settings.projectPath.isEmpty()) {
+    if (settings.projectPath.empty()) {
         QMessageBox::warning(this, tr("Missing information"), tr("Select a Python project directory to uninstall from."));
         return;
     }
@@ -386,14 +370,14 @@ void InstallerWindow::handleUninstall()
         return;
     }
 
-    BinaryPackager packager;
-    QString error;
+    auto packager = makePackager();
+    std::string error;
     if (!packager.uninstall(settings, &error)) {
-        QMessageBox::critical(this, tr("Uninstall failed"), error.isEmpty() ? tr("Unknown error.") : error);
+        QMessageBox::critical(this, tr("Uninstall failed"), error.empty() ? tr("Unknown error.") : QString::fromStdString(error));
         return;
     }
 
-    logMessage(tr("Uninstall completed for %1").arg(settings.projectPath));
+    logMessage(tr("Uninstall completed for %1").arg(QString::fromStdString(settings.projectPath)));
     QMessageBox::information(this, tr("Success"), tr("PyAppExec was uninstalled."));
     updateActionButtons();
 }
@@ -404,12 +388,12 @@ void InstallerWindow::handleCreateBundle()
     SettingsModel settings = gatherSettings();
     settings.bundleProject = true;
 
-    if (settings.projectPath.isEmpty()) {
+    if (settings.projectPath.empty()) {
         QMessageBox::warning(this, tr("Missing information"), tr("Select a Python project directory."));
         return;
     }
 
-    const QString iniPath = QDir(settings.projectPath).filePath(QStringLiteral("pyappexec.ini"));
+    const QString iniPath = QDir(QString::fromStdString(settings.projectPath)).filePath(QStringLiteral("pyappexec.ini"));
     if (!QFileInfo::exists(iniPath)) {
         QMessageBox::warning(this, tr("Missing configuration"), tr("pyappexec.ini not found in the selected directory."));
         return;
@@ -430,15 +414,15 @@ void InstallerWindow::handleCreateBundle()
         return;
     }
 
-    BinaryPackager packager;
-    QString createdIni;
-    QString error;
-    if (!packager.install(settings, iniContents, &createdIni, &error, /*createBundle=*/true, /*writeIni=*/false)) {
-        QMessageBox::critical(this, tr("Bundle failed"), error.isEmpty() ? tr("Unknown error.") : error);
+    auto packager = makePackager();
+    std::string createdIni;
+    std::string error;
+    if (!packager.install(settings, iniContents.toStdString(), &createdIni, &error, /*createBundle=*/true, /*writeIni=*/false)) {
+        QMessageBox::critical(this, tr("Bundle failed"), error.empty() ? tr("Unknown error.") : QString::fromStdString(error));
         return;
     }
 
-    logMessage(tr("Created bundled app for %1").arg(settings.appName));
+    logMessage(tr("Created bundled app for %1").arg(QString::fromStdString(settings.appName)));
     QMessageBox::information(this, tr("Success"), tr("Bundled app created."));
 #else
     QMessageBox::information(this, tr("Not supported"), tr("Bundle creation is macOS-only."));

@@ -48,7 +48,7 @@ if ! ${PKG_CONFIG} --modversion gio-2.0 >/dev/null 2>&1; then
     exit 1
 fi
 
-for dependency in qt boost spdlog curl libarchive; do
+for dependency in qt boost spdlog curl libarchive nlohmann-json; do
     prefix="$(brew --prefix "${dependency}")"
     export CMAKE_PREFIX_PATH="${prefix}:${CMAKE_PREFIX_PATH:-}"
 done
