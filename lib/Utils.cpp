@@ -144,15 +144,40 @@ ProcessEnvironment processEnvironment(const Utils::Environment& overrides)
     return environment;
 }
 
-fs::path findFile(fs::path candidate)
+bool isExecutableFile(const fs::path& path)
 {
     std::error_code ec;
+    if (fs::is_regular_file(path, ec)) {
+        return true;
+    }
 #ifdef _WIN32
-    if (!fs::is_regular_file(candidate, ec) && !candidate.has_extension()) {
+    // Windows Store applications expose executable aliases as reparse points.
+    // They can be launched directly even when filesystem::is_regular_file is false.
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_REPARSE_POINT) {
+        return false;
+    }
+    WIN32_FIND_DATAW data{};
+    const HANDLE search = FindFirstFileW(path.c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    FindClose(search);
+    return data.dwReserved0 == IO_REPARSE_TAG_APPEXECLINK;
+#else
+    return false;
+#endif
+}
+
+fs::path findFile(fs::path candidate)
+{
+#ifdef _WIN32
+    if (!isExecutableFile(candidate) && !candidate.has_extension()) {
         candidate += ".exe";
     }
 #endif
-    if (!fs::is_regular_file(candidate, ec)) {
+    if (!isExecutableFile(candidate)) {
         return {};
     }
 #ifndef _WIN32
