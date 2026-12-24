@@ -4,7 +4,7 @@ Troubleshooting
 Python discovery
 ----------------
 
-Install a Python version that satisfies python_min_ver or set PYAPPEXEC_PYTHON to an absolute interpreter path. On Linux, PyAppExec can attempt to install Python with apt, dnf or pacman. If automatic installation is unavailable, consult the configured python_download_url.
+The launcher can provision a compatible standalone CPython runtime automatically on supported Windows, macOS and Linux architectures. On Linux, existing package-manager installation remains available. If automatic installation fails, use the GUI's Install Python, Choose Python or Retry actions. From the command line, use --python with an existing interpreter path or --managed-python to try a managed runtime. The configured python_download_url provides a manual installation link.
 
 Virtual environment failures
 ----------------------------

@@ -8,6 +8,8 @@ The default virtual environment resides at <config_root>/venv. An explicitly con
 
 Use --reset-venv or the generated reset helper after closing the Python application. The reset operation resolves the same paths as provisioning and checks directory ownership.
 
+Managed Python runtimes are installed in <config_root>/python-runtime with checksum verification and staging before publication. Resetting the virtual environment retains these runtimes for reuse. Uninstalling PyAppExec removes its owned Python runtime directories along with the other managed app state.
+
 Dependency caching
 ------------------
 
