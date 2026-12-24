@@ -1,15 +1,16 @@
 #ifndef GUIRUNNER_HPP
 #define GUIRUNNER_HPP
 
+#include "CliParser.hpp"
 #include <filesystem>
 #include <string>
-#include <vector>
 
 int runGuiApplication(int argc, char** argv,
-                      const std::vector<std::string>& forwardedArgs,
+                      const CliOptions& options,
                       const std::filesystem::path& configPath,
                       const std::filesystem::path& guiStatePath,
                       const std::string& appDisplayName,
+                      const std::string& pythonDownloadUrl,
                       bool autoSuppressAfterSuccess);
 
 #endif

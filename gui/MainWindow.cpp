@@ -1,4 +1,5 @@
 #include "gui/MainWindow.hpp"
+#include "AppPaths.hpp"
 
 #include <QAction>
 #include "AppMetadata.hpp"
@@ -8,7 +9,9 @@
 // cppcheck-suppress missingIncludeSystem
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDesktopServices>
 #include <QFile>
+#include <QFileDialog>
 #include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
@@ -30,6 +33,7 @@
 #include <QScrollBar>
 #include <QPixmap>
 #include <QTextCursor>
+#include <QUrl>
 // cppcheck-suppress missingIncludeSystem
 #include <QVBoxLayout>
 #include <QObject>
@@ -50,16 +54,19 @@ QString terminalTitle()
 }
 
 
-MainWindow::MainWindow(const QStringList& cliArguments,
+MainWindow::MainWindow(const CliOptions& options,
+                       const std::filesystem::path& configPath,
                        const QString& stateFilePath,
                        const QString& logFilePath,
                        const QString& appDisplayName,
+                       const QString& pythonDownloadUrl,
                        bool autoSuppressAfterSuccess,
                        QWidget* parent) :
     QMainWindow(parent),
-    cliArguments_(cliArguments),
+    options_(options), configPath_(configPath),
     stateFilePath_(stateFilePath),
     appDisplayName_(appDisplayName.isEmpty() ? tr("PyAppExec") : appDisplayName),
+    pythonDownloadUrl_(pythonDownloadUrl),
     autoSuppressAfterSuccess_(autoSuppressAfterSuccess)
 {
     setWindowTitle(QStringLiteral("%1 (via PyAppExec)").arg(appDisplayName_));
@@ -100,6 +107,34 @@ MainWindow::MainWindow(const QStringList& cliArguments,
     progressBar_->setRange(0, 0);
     layout->addWidget(progressBar_);
 
+    recovery_ = new QWidget(central);
+    auto* recoveryButtons = new QHBoxLayout(recovery_);
+    recoveryButtons->setContentsMargins(0, 0, 0, 0);
+    auto* retry = new QPushButton(tr("Retry"), recovery_);
+    auto* installPython = new QPushButton(tr("Install Python"), recovery_);
+    auto* choosePython = new QPushButton(tr("Choose Python..."), recovery_);
+    auto* downloads = new QPushButton(tr("Python downloads"), recovery_);
+    recoveryButtons->addWidget(retry);
+    recoveryButtons->addWidget(installPython);
+    recoveryButtons->addWidget(choosePython);
+    recoveryButtons->addWidget(downloads);
+    recoveryButtons->addStretch();
+    layout->addWidget(recovery_);
+    recovery_->hide();
+
+    connect(retry, &QPushButton::clicked, this, [this] {
+        appendOutput(tr("\nRetrying setup...\n"), false);
+        startProcess();
+    });
+    connect(installPython, &QPushButton::clicked, this, [this] {
+        options_.python.executable.reset();
+        options_.python.mode = PythonInstallMode::Managed;
+        appendOutput(tr("\nPreparing a managed Python interpreter...\n"), false);
+        startProcess();
+    });
+    connect(choosePython, &QPushButton::clicked, this, &MainWindow::chooseInterpreter);
+    connect(downloads, &QPushButton::clicked, this, &MainWindow::openPythonDownloads);
+
     auto* buttons = new QHBoxLayout();
     buttons->addStretch();
     suppressCheckBox_ = new QCheckBox(tr("Hide GUI after successful runs"), central);
@@ -131,27 +166,62 @@ MainWindow::MainWindow(const QStringList& cliArguments,
 
 void MainWindow::startProcess()
 {
-    process_ = new QProcess(this);
-    process_->setProcessChannelMode(QProcess::SeparateChannels);
+    if (process_ && process_->state() != QProcess::NotRunning) {
+        return;
+    }
+    if (!process_) {
+        process_ = new QProcess(this);
+        process_->setProcessChannelMode(QProcess::SeparateChannels);
 #if defined(Q_OS_UNIX) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    process_->setChildProcessModifier([] { ::setpgid(0, 0); });
+        process_->setChildProcessModifier([] { ::setpgid(0, 0); });
 #endif
 
-    connect(process_, &QProcess::readyReadStandardOutput, this, &MainWindow::handleStdOutput);
-    connect(process_, &QProcess::readyReadStandardError, this, &MainWindow::handleStdError);
-    connect(process_, &QProcess::finished, this, &MainWindow::handleProcessFinished);
-    connect(process_, &QProcess::errorOccurred, this, &MainWindow::handleProcessError);
+        connect(process_, &QProcess::readyReadStandardOutput, this, &MainWindow::handleStdOutput);
+        connect(process_, &QProcess::readyReadStandardError, this, &MainWindow::handleStdError);
+        connect(process_, &QProcess::finished, this, &MainWindow::handleProcessFinished);
+        connect(process_, &QProcess::errorOccurred, this, &MainWindow::handleProcessError);
+    }
 
-    QString program = QCoreApplication::applicationFilePath();
-    QStringList args = cliArguments_;
-    if (!args.contains(QStringLiteral("--no-gui"))) {
-        args << QStringLiteral("--no-gui");
+    completedSuccessfully_ = false;
+    result_ = 1;
+    recovery_->hide();
+    closeButton_->setEnabled(false);
+    suppressCheckBox_->setChecked(false);
+    suppressCheckBox_->setEnabled(false);
+    progressBar_->setRange(0, 0);
+    QStringList args;
+    for (const auto& argument : guiWorkerArguments(options_, configPath_)) {
+        args << QString::fromStdString(argument);
     }
 
     statusLabel_->setText(tr("Status: running setup..."));
-    process_->start(program, args);
+    process_->start(QCoreApplication::applicationFilePath(), args);
 }
 
+void MainWindow::chooseInterpreter()
+{
+    auto initial = configPath_.parent_path();
+    if (options_.python.executable) {
+        initial = AppPaths::fromUtf8(*options_.python.executable).parent_path();
+    }
+    const auto selected = QFileDialog::getOpenFileName(this, tr("Choose a Python interpreter"),
+                                                       QString::fromStdString(AppPaths::toUtf8(initial)));
+    if (!selected.isEmpty()) {
+        options_.python.executable = selected.toStdString();
+        options_.python.mode = PythonInstallMode::ExistingOnly;
+        appendOutput(tr("\nRetrying with Python: %1\n").arg(selected), false);
+        startProcess();
+    }
+}
+
+void MainWindow::openPythonDownloads()
+{
+    const QUrl url(pythonDownloadUrl_);
+    if (!url.isValid() || (url.scheme() != QStringLiteral("https") && url.scheme() != QStringLiteral("http")) ||
+        !QDesktopServices::openUrl(url)) {
+        QMessageBox::warning(this, appDisplayName_, tr("Unable to open Python downloads: %1").arg(pythonDownloadUrl_));
+    }
+}
 
 void MainWindow::handleStdOutput()
 {
@@ -183,10 +253,10 @@ void MainWindow::handleProcessFinished(int exitCode, QProcess::ExitStatus status
         }
     } else {
         statusLabel_->setText(tr("Status: failed (exit code %1)").arg(exitCode));
-        QMessageBox::critical(this, appDisplayName_, tr("The launcher encountered an error. Review the log output above."));
         suppressCheckBox_->setChecked(false);
         suppressCheckBox_->setEnabled(false);
         persistGuiPreference(false);
+        recovery_->show();
     }
 }
 
@@ -196,6 +266,8 @@ void MainWindow::handleProcessError(QProcess::ProcessError error)
     if (error != QProcess::FailedToStart) {
         return;
     }
+    completedSuccessfully_ = false;
+    result_ = 1;
     progressBar_->setRange(0, 1);
     progressBar_->setValue(0);
     closeButton_->setEnabled(true);
@@ -204,6 +276,7 @@ void MainWindow::handleProcessError(QProcess::ProcessError error)
     suppressCheckBox_->setChecked(false);
     suppressCheckBox_->setEnabled(false);
     persistGuiPreference(false);
+    recovery_->show();
 }
 
 

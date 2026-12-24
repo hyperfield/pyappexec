@@ -338,7 +338,7 @@ class RuntimeTests(unittest.TestCase):
             env["XDG_RUNTIME_DIR"] = str(runtime)
         forwarded = ["--version", "", "argument with spaces", 'quote"slash\\', "føø"]
         with (requested / "launcher-output.txt").open("w") as output:
-            process = subprocess.Popen([str(launcher), "--config", str(ini), "--", *forwarded],
+            process = subprocess.Popen([str(launcher), "--config", str(ini), "--python", sys.executable, "--", *forwarded],
                                        cwd=requested, env=env, stdout=output, stderr=subprocess.STDOUT,
                                        start_new_session=os.name != "nt")
             try:
@@ -367,6 +367,76 @@ class RuntimeTests(unittest.TestCase):
                     else:
                         os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=10)
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows recovery controls")
+    def test_gui_retries_after_python_selection_is_corrected(self):
+        if self.gui is None:
+            self.skipTest("Headless build")
+        invalid = self.root / ("missing Python" + SUFFIX)
+        folder, ini = self.case("gui-retry", options={
+            "GUI": "true", "python_auto_install": "false", "python_executable": str(invalid),
+        })
+        with (folder / "launcher-output.txt").open("w") as output:
+            process = subprocess.Popen([str(self.gui), "--config", str(ini)], cwd=folder, env=self.env,
+                                       stdout=output, stderr=subprocess.STDOUT)
+            try:
+                window = self.wait_for_native_recovery(process)
+                log = folder / ".pyappexec_gui.log"
+                self.assertIn("selected interpreter", log.read_text(encoding="utf-8"))
+                ini.write_text(ini.read_text().replace(str(invalid), sys.executable), encoding="utf-8")
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                user32.PostMessageW(window, 0x0111, 101, 0)  # Retry
+                deadline = time.monotonic() + 40
+                while time.monotonic() < deadline and process.poll() is None:
+                    if "APP_RAN" in log.read_text(encoding="utf-8", errors="replace"):
+                        break
+                    time.sleep(0.1)
+                self.assertIn("APP_RAN", log.read_text(encoding="utf-8"))
+                self.close_native_window(process)
+                self.assertEqual(process.wait(timeout=10), 0)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=10)
+
+    def wait_for_native_recovery(self, process):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetDlgItem.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+        enum_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and process.poll() is None:
+            launcher = None
+
+            @enum_callback
+            def visit(window, _):
+                nonlocal launcher
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+                if pid.value == process.pid:
+                    name = ctypes.create_unicode_buffer(64)
+                    user32.GetClassNameW(window, name, len(name))
+                    if name.value == "PyAppExec.Launcher":
+                        launcher = window
+                return True
+
+            user32.EnumWindows(visit, 0)
+            if launcher:
+                retry = user32.GetDlgItem(launcher, 101)
+                if retry and user32.IsWindowEnabled(launcher) and user32.IsWindowVisible(retry) and user32.IsWindowEnabled(retry):
+                    return launcher
+            time.sleep(0.1)
+        self.fail("The native GUI did not offer a Retry action after the failed Python selection")
 
     def close_native_window(self, process):
         import ctypes

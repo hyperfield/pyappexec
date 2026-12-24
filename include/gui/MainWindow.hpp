@@ -1,10 +1,12 @@
 #ifndef MAINWINDOW_HPP
 #define MAINWINDOW_HPP
 
+#include "CliParser.hpp"
 #include <QMainWindow>
 #include <QProcess>
 #include <QStringList>
 #include <QFile>
+#include <filesystem>
 
 class QLabel;
 class QPlainTextEdit;
@@ -19,10 +21,12 @@ class MainWindow : public QMainWindow
     Q_OBJECT
 
 public:
-    explicit MainWindow(const QStringList& cliArguments,
+    explicit MainWindow(const CliOptions& options,
+                        const std::filesystem::path& configPath,
                         const QString& stateFilePath,
                         const QString& logFilePath,
                         const QString& appDisplayName,
+                        const QString& pythonDownloadUrl,
                         bool autoSuppressAfterSuccess,
                         QWidget* parent = nullptr);
     int result() const { return result_; }
@@ -37,17 +41,22 @@ private slots:
 
 private:
     void startProcess();
+    void chooseInterpreter();
+    void openPythonDownloads();
     void appendOutput(const QString& text, bool isError);
     void persistGuiPreference(bool suppress);
     void closeEvent(QCloseEvent* event) override;
 
-    QStringList cliArguments_;
+    CliOptions options_;
+    std::filesystem::path configPath_;
     QString stateFilePath_;
     QString appDisplayName_;
+    QString pythonDownloadUrl_;
     QPlainTextEdit* terminalView_ {nullptr};
     QProgressBar* progressBar_ {nullptr};
     QLabel* statusLabel_ {nullptr};
     QPushButton* closeButton_ {nullptr};
+    QWidget* recovery_ {nullptr};
     QCheckBox* suppressCheckBox_ {nullptr};
     QProcess* process_ {nullptr};
     bool completedSuccessfully_ {false};

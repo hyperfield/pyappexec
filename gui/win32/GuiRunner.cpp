@@ -1,10 +1,12 @@
 #include "gui/GuiRunner.hpp"
+#include "AppPaths.hpp"
 #include "gui/win32/NativeWindow.hpp"
 #include "ConfigLoader.hpp"
 #include "WindowsCommandLine.hpp"
 #include "WindowsProcess.hpp"
 
 #include <commctrl.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <array>
@@ -219,19 +221,15 @@ std::string completeUtf8(std::string& pending, std::string_view data, bool final
 
 class LauncherWindow final : public win32ui::Window {
 public:
-    LauncherWindow(const std::vector<std::string>& forwardedArgs,
+    LauncherWindow(CliOptions options,
                    std::filesystem::path configPath,
                    std::filesystem::path preferencePath,
                    std::string appName,
+                   std::string pythonDownloadUrl,
                    bool autoSuppress)
         : configPath_(std::move(configPath)), preferencePath_(std::move(preferencePath)),
-          appName_(appName.empty() ? L"PyAppExec" : wide(appName)), autoSuppress_(autoSuppress)
-    {
-        arguments_ = {L"--gui-worker", L"--no-gui", L"--config", configPath_.wstring(), L"--"};
-        for (const auto& argument : forwardedArgs) {
-            arguments_.push_back(wide(argument));
-        }
-    }
+          appName_(appName.empty() ? L"PyAppExec" : wide(appName)), pythonDownloadUrl_(wide(pythonDownloadUrl)),
+          autoSuppress_(autoSuppress), options_(std::move(options)) {}
 
     int run()
     {
@@ -254,10 +252,15 @@ private:
         log_ = addControl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP,
                           0, WS_EX_CLIENTEDGE, Font::Monospace);
         SendMessageW(log_, EM_SETLIMITTEXT, 2000000, 0);
+        retry_ = addControl(L"BUTTON", L"&Retry", BS_PUSHBUTTON | WS_TABSTOP, retryId);
+        installPython_ = addControl(L"BUTTON", L"Install Python", BS_PUSHBUTTON | WS_TABSTOP, installPythonId);
+        choosePython_ = addControl(L"BUTTON", L"Choose Python...", BS_PUSHBUTTON | WS_TABSTOP, choosePythonId);
+        downloadPython_ = addControl(L"BUTTON", L"Python downloads", BS_PUSHBUTTON | WS_TABSTOP, downloadPythonId);
         hide_ = addControl(L"BUTTON", L"Hide GUI after successful runs", BS_AUTOCHECKBOX | WS_TABSTOP);
         close_ = addControl(L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
         EnableWindow(hide_, FALSE);
         EnableWindow(close_, FALSE);
+        showRecovery(false);
     }
 
     void layout(int width, int height) override
@@ -268,7 +271,11 @@ private:
         place(status_, margin, 60, content, 24);
         place(progress_, margin, 94, content, 12);
         place(details_, margin, 126, content, 22);
-        place(log_, margin, 152, content, height - 152 - 76);
+        place(log_, margin, 152, content, height - 152 - (recoveryVisible_ ? 124 : 76));
+        place(retry_, margin, height - 100, 88, 32);
+        place(installPython_, margin + 96, height - 100, 112, 32);
+        place(choosePython_, margin + 216, height - 100, 134, 32);
+        place(downloadPython_, margin + 358, height - 100, 148, 32);
         place(hide_, margin, height - 52, content - 130, 32);
         place(close_, width - margin - 110, height - 52, 110, 32);
     }
@@ -288,8 +295,38 @@ private:
             }
         }
 
+        startWorker();
+    }
+
+    void showRecovery(bool visible)
+    {
+        recoveryVisible_ = visible;
+        for (HWND button : {retry_, installPython_, choosePython_, downloadPython_}) {
+            ShowWindow(button, visible ? SW_SHOW : SW_HIDE);
+            EnableWindow(button, visible);
+        }
+        layoutClient();
+    }
+
+    void startWorker()
+    {
+        completedSuccessfully_ = false;
+        setResult(1);
+        stdoutPending_.clear();
+        stderrPending_.clear();
+        SetWindowTextW(status_, L"Preparing Python environment...");
+        EnableWindow(close_, FALSE);
+        EnableWindow(hide_, FALSE);
+        win32ui::setChecked(hide_, false);
+        showRecovery(false);
+        SendMessageW(progress_, PBM_SETSTATE, PBST_NORMAL, 0);
+        SetWindowLongPtrW(progress_, GWL_STYLE, GetWindowLongPtrW(progress_, GWL_STYLE) | PBS_MARQUEE);
+        std::vector<std::wstring> arguments;
+        for (const auto& argument : guiWorkerArguments(options_, configPath_)) {
+            arguments.push_back(wide(argument));
+        }
         try {
-            worker_.start(arguments_);
+            worker_.start(arguments);
             running_ = true;
             SendMessageW(progress_, PBM_SETMARQUEE, TRUE, 30);
             if (!SetTimer(handle(), workerTimer, 50, nullptr)) {
@@ -359,12 +396,39 @@ private:
             const auto status = L"Setup failed (exit code " + std::to_wstring(code) + L")";
             SetWindowTextW(status_, status.c_str());
             ConfigLoader::writeGuiPreference(preferencePath_, false);
-            if (!confirmingClose_) {
-                win32ui::showMessage(handle(), appName_, error.empty() ? L"The launcher encountered an error." : error,
-                                     L"Review the setup output for details.", true);
+            showRecovery(true);
+            if (!confirmingClose_ && !error.empty()) {
+                win32ui::showMessage(handle(), appName_, error, L"Review the setup output for details.", true);
             }
         }
         SetFocus(close_);
+    }
+
+    void chooseInterpreter()
+    {
+        std::filesystem::path initial = configPath_.parent_path();
+        if (options_.python.executable) {
+            initial = AppPaths::fromUtf8(*options_.python.executable).parent_path();
+        }
+        const auto selected = win32ui::pickPythonExecutable(handle(), initial);
+        if (!selected.empty()) {
+            options_.python.executable = AppPaths::toUtf8(selected);
+            options_.python.mode = PythonInstallMode::ExistingOnly;
+            appendOutput("\nRetrying with Python: " + *options_.python.executable + "\n", false, true);
+            startWorker();
+        }
+    }
+
+    void openPythonDownloads()
+    {
+        if (!pythonDownloadUrl_.starts_with(L"https://") && !pythonDownloadUrl_.starts_with(L"http://")) {
+            win32ui::showMessage(handle(), appName_, L"Invalid Python download link", pythonDownloadUrl_, true);
+            return;
+        }
+        const auto result = ShellExecuteW(handle(), L"open", pythonDownloadUrl_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            win32ui::showMessage(handle(), appName_, L"Unable to open Python downloads", pythonDownloadUrl_, true);
+        }
     }
 
     void requestClose()
@@ -409,6 +473,28 @@ private:
                     win32ui::showAbout(handle(), L"About PyAppExec",
                         L"PyAppExec prepares Python interpreters, virtual environments and external tools for your application.");
                     return 0;
+                case retryId:
+                    if (!running_ && recoveryVisible_) {
+                        appendOutput("\nRetrying setup...\n", false, true);
+                        startWorker();
+                    }
+                    return 0;
+                case installPythonId:
+                    if (!running_ && recoveryVisible_) {
+                        options_.python.executable.reset();
+                        options_.python.mode = PythonInstallMode::Managed;
+                        appendOutput("\nPreparing a managed Python interpreter...\n", false, true);
+                        startWorker();
+                    }
+                    return 0;
+                case choosePythonId:
+                    if (!running_ && recoveryVisible_) {
+                        chooseInterpreter();
+                    }
+                    return 0;
+                case downloadPythonId:
+                    openPythonDownloads();
+                    return 0;
                 default:
                     break;
             }
@@ -422,11 +508,16 @@ private:
 
     static constexpr UINT_PTR workerTimer = 1;
     static constexpr int aboutId = 100;
+    static constexpr int retryId = 101;
+    static constexpr int installPythonId = 102;
+    static constexpr int choosePythonId = 103;
+    static constexpr int downloadPythonId = 104;
     std::filesystem::path configPath_;
     std::filesystem::path preferencePath_;
     std::wstring appName_;
+    std::wstring pythonDownloadUrl_;
     bool autoSuppress_;
-    std::vector<std::wstring> arguments_;
+    CliOptions options_;
     WorkerProcess worker_;
     std::ofstream logFile_;
     std::string stdoutPending_;
@@ -434,22 +525,28 @@ private:
     bool running_{false};
     bool completedSuccessfully_{false};
     bool confirmingClose_{false};
+    bool recoveryVisible_{false};
     HWND heading_{nullptr};
     HWND status_{nullptr};
     HWND progress_{nullptr};
     HWND details_{nullptr};
     HWND log_{nullptr};
+    HWND retry_{nullptr};
+    HWND installPython_{nullptr};
+    HWND choosePython_{nullptr};
+    HWND downloadPython_{nullptr};
     HWND hide_{nullptr};
     HWND close_{nullptr};
 };
 
 } // namespace
 
-int runGuiApplication(int, char**, const std::vector<std::string>& forwardedArgs,
+int runGuiApplication(int, char**, const CliOptions& options,
                       const std::filesystem::path& configPath,
                       const std::filesystem::path& guiStatePath,
-                      const std::string& appDisplayName, bool autoSuppressAfterSuccess)
+                      const std::string& appDisplayName, const std::string& pythonDownloadUrl,
+                      bool autoSuppressAfterSuccess)
 {
-    return LauncherWindow(forwardedArgs, configPath, guiStatePath, appDisplayName,
+    return LauncherWindow(options, configPath, guiStatePath, appDisplayName, pythonDownloadUrl,
                           autoSuppressAfterSuccess).run();
 }

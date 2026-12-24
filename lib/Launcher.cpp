@@ -32,7 +32,11 @@ int Launcher::run(const CliOptions& options, const SpecConfig& config,
     if (hide.empty()) {
         hide = config.get_value(section, "GUI_HIDE_AFTER_SUCCESS");
     }
-    return runGuiApplication(argc, argv, options.forwardedArgs, loader.configPath(),
-                             preference, loader.determineAppDisplayName(config),
+    auto downloadUrl = config.get_value(section, "python_download_url");
+    if (downloadUrl.empty()) {
+        downloadUrl = "https://www.python.org/downloads/";
+    }
+    return runGuiApplication(argc, argv, options, loader.configPath(),
+                             preference, loader.determineAppDisplayName(config), downloadUrl,
                              AppBootstrapper::parseBool(hide, false));
 }

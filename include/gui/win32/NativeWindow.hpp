@@ -25,6 +25,7 @@ bool confirm(HWND owner, const std::wstring& title, const std::wstring& instruct
              const std::wstring& content);
 void showAbout(HWND owner, const std::wstring& title, const std::wstring& description);
 std::filesystem::path pickFolder(HWND owner, const std::filesystem::path& initial);
+std::filesystem::path pickPythonExecutable(HWND owner, const std::filesystem::path& initial);
 
 class Window {
 public:

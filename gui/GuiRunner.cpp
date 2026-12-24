@@ -6,10 +6,11 @@
 #include <QStringList>
 
 int runGuiApplication(int argc, char** argv,
-                      const std::vector<std::string>& forwardedArgs,
+                      const CliOptions& options,
                       const std::filesystem::path& configPath,
                       const std::filesystem::path& guiStatePath,
                       const std::string& appDisplayName,
+                      const std::string& pythonDownloadUrl,
                       bool autoSuppressAfterSuccess)
 {
     // Application arguments belong to the Python process, not Qt.
@@ -17,17 +18,11 @@ int runGuiApplication(int argc, char** argv,
     char* qtArgv[] = {argv[0], nullptr};
     QApplication app(qtArgc, qtArgv);
 
-    QStringList args{QStringLiteral("--gui-worker"), QStringLiteral("--no-gui"),
-                     QStringLiteral("--config"), QString::fromStdString(AppPaths::toUtf8(configPath)),
-                     QStringLiteral("--")};
-    for (const auto& entry : forwardedArgs) {
-        args << QString::fromStdString(entry);
-    }
-
-    MainWindow window(args,
+    MainWindow window(options, configPath,
                       QString::fromStdString(AppPaths::toUtf8(guiStatePath)),
                       QString::fromStdString(AppPaths::toUtf8(configPath.parent_path() / ".pyappexec_gui.log")),
                       QString::fromStdString(appDisplayName),
+                      QString::fromStdString(pythonDownloadUrl),
                       autoSuppressAfterSuccess);
     window.show();
     app.exec();

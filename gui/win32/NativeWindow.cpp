@@ -261,20 +261,37 @@ void showAbout(HWND owner, const std::wstring& title, const std::wstring& descri
     }
 }
 
-std::filesystem::path pickFolder(HWND owner, const std::filesystem::path& initial)
+namespace {
+
+std::filesystem::path pickPath(HWND owner, const std::filesystem::path& initial, bool folders)
 {
+    struct Apartment {
+        Apartment()
+        {
+            if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
+                throw std::runtime_error("Unable to initialize the Windows file picker.");
+            }
+        }
+        ~Apartment() { CoUninitialize(); }
+    } apartment;
+
     IFileOpenDialog* raw = nullptr;
     HRESULT result = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&raw));
     if (FAILED(result)) {
-        throw std::runtime_error("Unable to open the Windows folder picker.");
+        throw std::runtime_error("Unable to open the Windows file picker.");
     }
     std::unique_ptr<IFileOpenDialog, ReleaseInterface> dialog(raw);
     FILEOPENDIALOGOPTIONS options{};
     if (FAILED(dialog->GetOptions(&options)) ||
-        FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST))) {
-        throw std::runtime_error("Unable to configure the Windows folder picker.");
+        FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                                  (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST)))) {
+        throw std::runtime_error("Unable to configure the Windows file picker.");
     }
-    dialog->SetTitle(L"Select Python project");
+    dialog->SetTitle(folders ? L"Select Python project" : L"Choose a Python interpreter");
+    if (!folders) {
+        const COMDLG_FILTERSPEC filter{L"Python executable (*.exe)", L"*.exe"};
+        dialog->SetFileTypes(1, &filter);
+    }
     if (!initial.empty()) {
         IShellItem* folder = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
@@ -287,19 +304,31 @@ std::filesystem::path pickFolder(HWND owner, const std::filesystem::path& initia
         return {};
     }
     if (FAILED(result)) {
-        throw std::runtime_error("The Windows folder picker could not be opened.");
+        throw std::runtime_error("The Windows file picker could not be opened.");
     }
     IShellItem* selected = nullptr;
     if (FAILED(dialog->GetResult(&selected))) {
-        throw std::runtime_error("Unable to read the selected directory.");
+        throw std::runtime_error("Unable to read the selected path.");
     }
     std::unique_ptr<IShellItem, ReleaseInterface> item(selected);
     PWSTR name = nullptr;
     if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
-        throw std::runtime_error("Unable to resolve the selected directory.");
+        throw std::runtime_error("Unable to resolve the selected path.");
     }
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(name, CoTaskMemFree);
     return std::filesystem::path(name);
+}
+
+} // namespace
+
+std::filesystem::path pickFolder(HWND owner, const std::filesystem::path& initial)
+{
+    return pickPath(owner, initial, true);
+}
+
+std::filesystem::path pickPythonExecutable(HWND owner, const std::filesystem::path& initial)
+{
+    return pickPath(owner, initial, false);
 }
 
 Window::~Window()
