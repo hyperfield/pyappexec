@@ -17,6 +17,7 @@ std::filesystem::path fromUtf8(const std::string& value);
 std::string toUtf8(const std::filesystem::path& value);
 std::filesystem::path resolve(const std::string& value, const std::filesystem::path& base);
 std::filesystem::path normalize(const std::filesystem::path& path);
+std::filesystem::path filesystemPath(const std::filesystem::path& path);
 bool isLink(const std::filesystem::path& path);
 bool safeFilename(const std::string& name);
 bool contains(const std::filesystem::path& parent, const std::filesystem::path& path);

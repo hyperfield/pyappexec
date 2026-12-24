@@ -76,8 +76,9 @@ bool supported(const fs::path& file)
     return false;
 }
 
-void extract(const fs::path& file, const fs::path& destination)
+void extract(const fs::path& file, const fs::path& destinationPath)
 {
+    const auto destination = AppPaths::filesystemPath(destinationPath);
     std::unique_ptr<archive, decltype(&archive_read_free)> reader(archive_read_new(), archive_read_free);
     if (!reader) {
         throw std::runtime_error("Unable to initialize archive reader.");
@@ -85,7 +86,8 @@ void extract(const fs::path& file, const fs::path& destination)
     archive_read_support_filter_all(reader.get());
     archive_read_support_format_all(reader.get());
 #ifdef _WIN32
-    check(archive_read_open_filename_w(reader.get(), file.c_str(), 65536), reader.get());
+    const auto archivePath = AppPaths::filesystemPath(file);
+    check(archive_read_open_filename_w(reader.get(), archivePath.c_str(), 65536), reader.get());
 #else
     check(archive_read_open_filename(reader.get(), file.c_str(), 65536), reader.get());
 #endif

@@ -152,6 +152,24 @@ fs::path normalize(const fs::path& path)
     return ec ? fs::absolute(path).lexically_normal() : result;
 }
 
+fs::path filesystemPath(const fs::path& path)
+{
+#ifdef _WIN32
+    // Extended-length paths also work when the system-wide long-path setting
+    // is disabled. Keep the original path for display and child processes.
+    const auto absolute = fs::absolute(path).lexically_normal().make_preferred().wstring();
+    if (absolute.starts_with(L"\\\\?\\") || absolute.starts_with(L"\\\\.\\")) {
+        return absolute;
+    }
+    if (absolute.starts_with(L"\\\\")) {
+        return fs::path(L"\\\\?\\UNC\\" + absolute.substr(2));
+    }
+    return fs::path(L"\\\\?\\" + absolute);
+#else
+    return path;
+#endif
+}
+
 bool isLink(const fs::path& path)
 {
     std::error_code ec;
@@ -301,20 +319,21 @@ bool hasVenvMarker(const State& state)
 
 void removeTree(const fs::path& path)
 {
+    const auto target = filesystemPath(path);
     std::error_code ec;
-    const auto status = fs::symlink_status(path, ec);
+    const auto status = fs::symlink_status(target, ec);
     if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) {
         return;
     }
     if (ec) {
         throw fs::filesystem_error("Inspecting managed path", path, ec);
     }
-    if (fs::is_directory(status) && !isLink(path)) {
-        for (const auto& entry : fs::directory_iterator(path)) {
+    if (fs::is_directory(status) && !isLink(target)) {
+        for (const auto& entry : fs::directory_iterator(target)) {
             removeTree(entry.path());
         }
     }
-    fs::remove(path);
+    fs::remove(target);
 }
 
 struct Lock::Handle {
