@@ -46,7 +46,7 @@ public:
     static std::string sha256(const std::filesystem::path& path);
     static std::string sha256Text(const std::string& data);
     static bool downloadFile(const std::string& url, const std::filesystem::path& output,
-                             const std::string& expectedSha256 = {});
+                             const std::string& expectedSha256 = {}, bool httpsOnly = false);
     static std::uintmax_t getRemoteFileSize(const std::string& url);
     static std::string getFileNameFromUrl(const std::string& url);
     static std::string extractVersion(const std::string& output, const std::string& regexPattern);

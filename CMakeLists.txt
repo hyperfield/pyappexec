@@ -253,6 +253,7 @@ if(BUILD_LAUNCHER)
         lib/Archive.cpp
         lib/LauncherCli.cpp
         lib/PythonManager.cpp
+        lib/ManagedPython.cpp
         lib/Utils.cpp
         lib/Logger.cpp
         ${_PYAPPEXEC_RESOURCE_SOURCE}

@@ -36,7 +36,7 @@ struct PythonSetupStatus {
 class AppBootstrapper
 {
 public:
-    explicit AppBootstrapper(const SpecConfig& specConfig);
+    explicit AppBootstrapper(const SpecConfig& specConfig, const PythonSelection& selection = {});
     int run(const std::vector<std::string>& forwardedArgs, bool captureOutput, bool detachAfterLaunch);
     bool setupVirtualEnv();
     bool installPythonDependencies();
@@ -67,6 +67,11 @@ private:
     AppPaths::State state_;
     std::string python_download_url;
     std::string python_min_ver;
+    std::string python_install_url;
+    std::string python_install_sha256;
+    std::filesystem::path requestedPython_;
+    PythonInstallMode pythonMode_;
+    bool autoInstallPython_{true};
     std::filesystem::path exec_app_path;
     std::filesystem::path requirements_file;
     std::vector<std::string> exec_app_args;

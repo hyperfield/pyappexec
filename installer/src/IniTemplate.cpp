@@ -35,6 +35,10 @@ std::string IniTemplate::generate(const SettingsModel& settings, const Inspectio
         ini << '[' << os << ":main]\n"
             << "python_download_url = https://www.python.org/downloads/\n"
             << "python_min_ver = 3.10\n"
+            << "python_auto_install = true\n"
+            << "python_executable = \n"
+            << "python_install_url = \n"
+            << "python_install_sha256 = \n"
             << "app_id = " << appId << '\n'
             << "app_name = " << appName << '\n'
             << "config_root = \n"

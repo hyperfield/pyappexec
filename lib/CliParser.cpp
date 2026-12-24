@@ -54,6 +54,21 @@ CliOptions CliParser::parse() const
         } else if (arg == "--gui-worker") {
             options.guiWorker = true;
             options.forceCli = true;
+        } else if (arg == "--managed-python") {
+            options.python.mode = PythonInstallMode::Managed;
+        } else if (arg == "--no-python-install") {
+            options.python.mode = PythonInstallMode::ExistingOnly;
+        } else if (arg == "--python") {
+            if (i + 1 >= arguments_.size() || arguments_[i + 1].starts_with("--") ||
+                arguments_[i + 1].empty()) {
+                throw std::runtime_error("--python requires an executable path.");
+            }
+            options.python.executable = arguments_[++i];
+        } else if (arg.starts_with("--python=")) {
+            if (arg.size() == 9) {
+                throw std::runtime_error("--python requires an executable path.");
+            }
+            options.python.executable = std::string(arg.substr(9));
         } else if (arg == "--config") {
             if (i + 1 >= arguments_.size() || arguments_[i + 1].starts_with("--") ||
                 arguments_[i + 1].empty()) {
@@ -69,7 +84,27 @@ CliOptions CliParser::parse() const
             options.forwardedArgs.emplace_back(arg);
         }
     }
+    if (options.python.executable && options.python.mode == PythonInstallMode::Managed) {
+        throw std::runtime_error("Choose either --python or --managed-python.");
+    }
     return options;
+}
+
+std::vector<std::string> guiWorkerArguments(const CliOptions& options, const std::filesystem::path& configPath)
+{
+    std::vector<std::string> args{"--gui-worker", "--no-gui", "--config", AppPaths::toUtf8(configPath)};
+    if (options.python.executable) {
+        args.push_back("--python");
+        args.push_back(*options.python.executable);
+    }
+    if (options.python.mode == PythonInstallMode::Managed) {
+        args.push_back("--managed-python");
+    } else if (options.python.mode == PythonInstallMode::ExistingOnly) {
+        args.push_back("--no-python-install");
+    }
+    args.push_back("--");
+    args.insert(args.end(), options.forwardedArgs.begin(), options.forwardedArgs.end());
+    return args;
 }
 
 void CliParser::printHelp() const
@@ -80,6 +115,9 @@ void CliParser::printHelp() const
               << "Options:\n"
               << "  --config <path>     Use a specific pyappexec.ini\n"
               << "  --no-gui            Run in CLI mode\n"
+              << "  --python <path>     Use a particular Python interpreter\n"
+              << "  --managed-python    Use or download a managed Python interpreter\n"
+              << "  --no-python-install Use existing Python installations only\n"
               << "  --reset-gui         Clear the saved hide-GUI preference\n"
               << "  --reset-venv        Remove the configured managed virtual environment and exit\n"
               << "  --version, -v       Show version and exit\n"

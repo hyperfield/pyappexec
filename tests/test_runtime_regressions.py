@@ -133,6 +133,77 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(venv.exists())
         self.assertTrue((development / "keep").exists())
 
+    def test_explicit_python_selection_is_used_and_can_be_retried(self):
+        folder, ini = self.case("explicit-python", new_venv=True)
+        invalid = folder / ("missing interpreter" + SUFFIX)
+        failed = self.launch(folder, ini, "--python", str(invalid))
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("selected interpreter", failed.stdout)
+        self.assertFalse((folder / "state" / "python-runtime").exists())
+        self.assertFalse((folder / "state" / "venv").exists())
+
+        result = self.launch(folder, ini, "--python", sys.executable, "--no-python-install")
+        assert_ok(result)
+        self.assertIn("APP_RAN", result.stdout)
+        # An explicit selection must still be honored when an existing
+        # compatible virtual environment is present.
+        failed = self.launch(folder, ini, "--python=" + str(invalid))
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertTrue((folder / "state" / "venv" / "pyvenv.cfg").is_file())
+
+    def test_managed_python_requires_a_verified_runtime_archive(self):
+        folder = self.root / "invalid-managed-python"
+        folder.mkdir()
+        archive = folder / "runtime.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("python/placeholder.txt", "no interpreter here")
+        ini = project(folder, options={
+            "python_auto_install": "false",
+            "python_install_url": archive.as_uri(),
+            "python_install_sha256": "0" * 64,
+        })
+        failed = self.launch(folder, ini, "--managed-python")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("SHA-256 checksum does not match", failed.stdout)
+        runtime = folder / "state" / "python-runtime"
+        self.assertFalse(list(runtime.glob("python-*")))
+        self.assertFalse(list(runtime.glob(".stage*")))
+        ini.write_text(ini.read_text().replace("0" * 64, hashlib.sha256(archive.read_bytes()).hexdigest()))
+        failed = self.launch(folder, ini, "--managed-python")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("expected Python executable", failed.stdout)
+        self.assertFalse(list(runtime.glob("python-*")))
+        self.assertFalse(list(runtime.glob(".stage*")))
+        self.assertFalse((folder / "state" / "venv").exists())
+
+    @unittest.skipUnless(os.environ.get("PYAPPEXEC_TEST_MANAGED_PYTHON_ARCHIVE"),
+                         "Requires a local portable CPython archive for this architecture")
+    def test_managed_python_installation_and_offline_reuse(self):
+        archive = Path(os.environ["PYAPPEXEC_TEST_MANAGED_PYTHON_ARCHIVE"]).resolve()
+        folder, ini = self.case("managed-runtime", new_venv=True, options={
+            "python_auto_install": "false",
+            "python_install_url": archive.as_uri(),
+            "python_install_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "requirements_file": "requirements.txt",
+        }, script="import sys\nprint('APP_RAN', sys.base_prefix)\n")
+        (folder / "requirements.txt").write_text("# no network dependencies\n", encoding="utf-8")
+        result = self.launch(folder, ini, "--managed-python")
+        assert_ok(result)
+        self.assertIn("Managed Python", result.stdout)
+        self.assertIn("APP_RAN", result.stdout)
+        self.assertIn("python-runtime", result.stdout)
+        runtime = folder / "state" / "python-runtime"
+        self.assertEqual(len(list(runtime.glob("python-*"))), 1)
+        assert_ok(self.launch(folder, ini, "--reset-venv"))
+        # The installed interpreter must remain usable after resetting the venv,
+        # without accessing the original download or creating another runtime.
+        ini.write_text(ini.read_text().replace(archive.as_uri(), (folder / "unavailable.zip").as_uri()))
+        result = self.launch(folder, ini, "--managed-python")
+        assert_ok(result)
+        self.assertIn("APP_RAN", result.stdout)
+        self.assertNotIn("Downloading", result.stdout)
+        self.assertEqual(len(list(runtime.glob("python-*"))), 1)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux package-manager simulation")
     def test_missing_python_is_installed_and_cache_is_refreshed(self):
         folder, ini = self.case("missing-python", new_venv=True)

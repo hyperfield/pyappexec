@@ -280,7 +280,7 @@ std::vector<unsigned int> versionParts(const std::string& version)
 
 using CurlHandle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
 
-CurlHandle openCurl(const std::string& url)
+CurlHandle openCurl(const std::string& url, bool httpsOnly = false)
 {
     static const bool initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
     CurlHandle curl(initialized ? curl_easy_init() : nullptr, curl_easy_cleanup);
@@ -297,13 +297,13 @@ CurlHandle openCurl(const std::string& url)
     curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "PyAppExec");
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
 #if LIBCURL_VERSION_NUM >= 0x075500
-    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https,file,ftp,ftps");
-    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "http,https,ftp,ftps");
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, httpsOnly ? "https" : "http,https,file,ftp,ftps");
+    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, httpsOnly ? "https" : "http,https,ftp,ftps");
 #else
-    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS |
-                     CURLPROTO_FILE | CURLPROTO_FTP | CURLPROTO_FTPS);
-    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS |
-                     CURLPROTO_FTP | CURLPROTO_FTPS);
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, httpsOnly ? CURLPROTO_HTTPS :
+                     CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FILE | CURLPROTO_FTP | CURLPROTO_FTPS);
+    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS, httpsOnly ? CURLPROTO_HTTPS :
+                     CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FTP | CURLPROTO_FTPS);
 #endif
     return curl;
 }
@@ -606,7 +606,7 @@ std::string Utils::runPythonScriptFromResourceAndCaptureOutput(const std::string
 }
 
 bool Utils::downloadFile(const std::string& url, const fs::path& output,
-                         const std::string& expectedSha256)
+                         const std::string& expectedSha256, bool httpsOnly)
 {
     const fs::path temporary = uniqueSibling(output);
     try {
@@ -615,7 +615,7 @@ bool Utils::downloadFile(const std::string& url, const fs::path& output,
         if (!file) {
             throw std::runtime_error("Unable to open download destination.");
         }
-        auto curl = openCurl(url);
+        auto curl = openCurl(url, httpsOnly);
         curl_off_t lastProgress = 0;
         curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeDownload);
         curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &file);

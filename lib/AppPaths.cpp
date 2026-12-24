@@ -265,6 +265,11 @@ fs::path guiPreference(const State& state)
     return state.configRoot / ".pyappexec_gui_pref";
 }
 
+fs::path managedPythonDirectory(const State& state)
+{
+    return state.configRoot / "python-runtime";
+}
+
 bool safeManagedDirectory(const State& state, const fs::path& directory)
 {
     if (directory.empty() || isLink(directory)) {
@@ -428,6 +433,10 @@ void resetVenv(const State& state)
 void removeManagedState(const State& state)
 {
     resetVenv(state);
+    const auto runtime = managedPythonDirectory(state);
+    if (fs::exists(runtime) && safeManagedDirectory(state, runtime) && ownsDirectory(runtime, state.appId)) {
+        removeTree(runtime);
+    }
     const fs::path distrib = state.configRoot / "distrib";
     const bool defaultRoot = normalize(state.configRoot) == normalize(defaultConfigRoot(state.appId));
     if (fs::exists(distrib) && safeManagedDirectory(state, distrib) &&

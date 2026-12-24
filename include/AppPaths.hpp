@@ -32,6 +32,7 @@ struct State {
 
 State stateFromConfig(const SpecConfig& config);
 std::filesystem::path venvPython(const State& state);
+std::filesystem::path managedPythonDirectory(const State& state);
 std::filesystem::path guiPreference(const State& state);
 bool safeManagedDirectory(const State& state, const std::filesystem::path& directory);
 std::string directoryOwner(const std::filesystem::path& directory);

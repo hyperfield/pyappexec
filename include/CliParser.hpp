@@ -1,6 +1,8 @@
 #ifndef CLIPARSER_HPP
 #define CLIPARSER_HPP
 
+#include "PythonManager.hpp"
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,9 +15,12 @@ struct CliOptions
     bool showVersion{false};
     bool showHelp{false};
     bool guiWorker{false};
+    PythonSelection python;
     std::optional<std::string> configOverride;
     std::vector<std::string> forwardedArgs;
 };
+
+std::vector<std::string> guiWorkerArguments(const CliOptions& options, const std::filesystem::path& configPath);
 
 class CliParser
 {

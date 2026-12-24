@@ -17,7 +17,7 @@ int Launcher::run(const CliOptions& options, const SpecConfig& config,
                    AppBootstrapper::parseBool(config.get_value(section, "GUI"), false);
     if (showGui && ConfigLoader::loadGuiPreference(preference)) {
         try {
-            AppBootstrapper bootstrapper(config);
+            AppBootstrapper bootstrapper(config, options.python);
             showGui = bootstrapper.requiresProvisioning();
         } catch (const std::exception&) {
             // The GUI worker displays configuration and provisioning errors.

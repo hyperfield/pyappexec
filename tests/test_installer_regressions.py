@@ -193,6 +193,10 @@ class InstallerTests(unittest.TestCase):
         venv = custom / "venv"
         venv.mkdir(parents=True)
         (venv / "pyvenv.cfg").write_text("home = /fixture\n")
+        runtime = custom / "python-runtime"
+        runtime.mkdir()
+        (runtime / ".pyappexec-owner").write_text("REVIEW0001\n")
+        (runtime / "managed-fixture").write_text("managed Python")
         (custom / "keep").write_text("not managed")
         if os.name == "nt":
             default = Path(self.env["LOCALAPPDATA"]) / "PyAppExec" / "REVIEW0001"
@@ -206,6 +210,7 @@ class InstallerTests(unittest.TestCase):
         assert_ok(result)
         self.assertFalse(ini.exists())
         self.assertFalse(venv.exists())
+        self.assertFalse(runtime.exists())
         self.assertTrue((custom / "keep").exists())
         self.assertTrue((default / "keep").exists())
 

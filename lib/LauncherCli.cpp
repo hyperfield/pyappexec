@@ -51,7 +51,7 @@ int LauncherCli::run(const CliOptions& options, const SpecConfig& config, const 
     const bool detach = options.forceCli && !options.guiWorker && autoSuppress;
 
     try {
-        AppBootstrapper bootstrapper(config);
+        AppBootstrapper bootstrapper(config, options.python);
         const int result = bootstrapper.run(options.forwardedArgs, options.guiWorker, detach);
         if (result != 0) {
             ConfigLoader::writeGuiPreference(preference, false);
