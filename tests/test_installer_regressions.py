@@ -49,6 +49,24 @@ class InstallerTests(unittest.TestCase):
         assert_ok(result)
         self.assertIn("APP_RAN", result.stdout)
 
+    def test_installed_package_supports_relative_imports(self):
+        folder = self.root / "demo-pkg"
+        package = folder / "demo_pkg"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "message.py").write_text("text = 'PACKAGE_RAN'\n")
+        (package / "__main__.py").write_text("from .message import text\nprint(text, __package__)\n")
+        assert_ok(self.install(folder, cli_only=True))
+        ini = folder / "pyappexec.ini"
+        self.assertIn("exec_app_path = demo_pkg/__main__.py", ini.read_text())
+        if OS_PREFIX == "MacOS":
+            launcher = folder / "launcher.app" / "Contents" / "MacOS" / "launcher"
+        else:
+            launcher = folder / ("launcher" + SUFFIX)
+        result = run([launcher, "--config", ini], cwd=self.root, env=self.env)
+        assert_ok(result)
+        self.assertIn("PACKAGE_RAN demo_pkg", result.stdout)
+
     @unittest.skipUnless(os.name == "nt", "Windows runtime deployment")
     def test_native_windows_launcher_excludes_and_upgrades_qt_and_glib_files(self):
         folder = self.root / "native-project"

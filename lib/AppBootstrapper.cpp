@@ -47,15 +47,75 @@ std::string readFile(const fs::path& path)
     return input.bad() ? std::string{} : contents.str();
 }
 
-std::string inheritedPath()
-{
 #ifdef _WIN32
-    const wchar_t* path = _wgetenv(L"PATH");
-    return path ? AppPaths::toUtf8(fs::path(path)) : "";
+constexpr char pathSeparator = ';';
 #else
-    const char* path = std::getenv("PATH");
-    return path ? path : "";
+constexpr char pathSeparator = ':';
 #endif
+
+// Use the last configured value before falling back to the parent process.
+std::string takeSearchPath(Utils::Environment& environment, const std::string& name)
+{
+    std::string value;
+#ifdef _WIN32
+    if (const auto* path = _wgetenv(AppPaths::fromUtf8(name).c_str())) {
+        value = AppPaths::toUtf8(fs::path(path));
+    }
+#else
+    if (const auto* path = std::getenv(name.c_str())) {
+        value = path;
+    }
+#endif
+#ifdef _WIN32
+    const auto key = lowercase(name);
+#endif
+    std::erase_if(environment, [&](const auto& entry) {
+#ifdef _WIN32
+        const bool matches = lowercase(entry.first) == key;
+#else
+        const bool matches = entry.first == name;
+#endif
+        if (matches) {
+            value = entry.second;
+        }
+        return matches;
+    });
+    return value;
+}
+
+std::string packageModule(const fs::path& relative, const fs::path& appDir, Utils::Environment& environment)
+{
+    if (relative.filename() != "__main__.py" || !relative.has_parent_path()) {
+        return {};
+    }
+    auto package = relative.parent_path();
+    // In a src layout the source directory is an import root, not part of the package name.
+    const bool srcLayout = *package.begin() == "src" && package != "src" &&
+                           !fs::is_regular_file(appDir / "src" / "__init__.py");
+    if (srcLayout) {
+        package = package.lexically_relative("src");
+    }
+    std::string module;
+    for (const auto& component : package) {
+        const auto name = AppPaths::toUtf8(component);
+        // A dotted filename would resolve to a different path under python -m.
+        if (name.empty() || name.starts_with('-') || name.find('.') != std::string::npos) {
+            return {};
+        }
+        if (!module.empty()) {
+            module += '.';
+        }
+        module += name;
+    }
+    if (srcLayout) {
+        auto path = AppPaths::toUtf8(appDir / "src");
+        const auto existing = takeSearchPath(environment, "PYTHONPATH");
+        if (!existing.empty()) {
+            path += pathSeparator + existing;
+        }
+        environment.emplace_back("PYTHONPATH", path);
+    }
+    return module;
 }
 
 Utils::Environment parseEnvironmentAssignments(const std::string& spec)
@@ -732,31 +792,13 @@ Utils::Environment AppBootstrapper::processEnvironment(bool application) const
     if (application) {
         environment = exec_app_env;
     }
-    std::string path = inheritedPath();
-    for (auto it = environment.begin(); it != environment.end();) {
-#ifdef _WIN32
-        const bool isPath = lowercase(it->first) == "path";
-#else
-        const bool isPath = it->first == "PATH";
-#endif
-        if (isPath) {
-            path = it->second;
-            it = environment.erase(it);
-        } else {
-            ++it;
-        }
-    }
-#ifdef _WIN32
-    constexpr char separator = ';';
-#else
-    constexpr char separator = ':';
-#endif
+    const auto path = takeSearchPath(environment, "PATH");
     std::string prefixed;
     for (const auto& directory : requirement_bin_paths_) {
-        prefixed += AppPaths::toUtf8(directory) + separator;
+        prefixed += AppPaths::toUtf8(directory) + pathSeparator;
     }
     if (application) {
-        prefixed += AppPaths::toUtf8(AppPaths::venvPython(state_).parent_path()) + separator;
+        prefixed += AppPaths::toUtf8(AppPaths::venvPython(state_).parent_path()) + pathSeparator;
         environment.emplace_back("VIRTUAL_ENV", AppPaths::toUtf8(state_.venv));
     }
     environment.emplace_back("PATH", prefixed + path);
@@ -1040,10 +1082,15 @@ int AppBootstrapper::launchPythonApp(const std::vector<std::string>& forwardedAr
 #endif
     std::error_code ec;
     const auto relative = fs::relative(exec_app_path, state_.appDir, ec);
-    std::vector<std::string> args{"--", AppPaths::toUtf8(ec ? exec_app_path : relative)};
+    auto environment = processEnvironment(true);
+    std::vector<std::string> args;
+    if (auto module = ec ? std::string{} : packageModule(relative, state_.appDir, environment); !module.empty()) {
+        args = {"-m", module};
+    } else {
+        args = {"--", AppPaths::toUtf8(ec ? exec_app_path : relative)};
+    }
     args.insert(args.end(), exec_app_args.begin(), exec_app_args.end());
     args.insert(args.end(), forwardedArgs.begin(), forwardedArgs.end());
-    auto environment = processEnvironment(true);
     if (captureOutput && std::none_of(environment.begin(), environment.end(),
         [](const auto& entry) { return entry.first == "PYTHONUNBUFFERED"; })) {
         environment.emplace_back("PYTHONUNBUFFERED", "1");

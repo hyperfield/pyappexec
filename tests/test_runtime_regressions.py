@@ -97,6 +97,38 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn('["alpha", "beta;gamma", ["", "C:\\\\My Folder\\\\settings.json", "A#B", "--version", "last arg"], "input text"]',
                       result.stdout)
 
+    def test_src_package_preserves_working_directory_search_path_and_arguments(self):
+        folder, ini = self.case("src layout", options={
+            "exec_app_path": "src/outer/demo_pkg/__main__.py",
+            "exec_app_args": '"configured arg"',
+            "exec_env": "PYTHONPATH=extra",
+        })
+        package = folder / "src" / "outer" / "demo_pkg"
+        package.mkdir(parents=True)
+        (package.parent / "__init__.py").touch()
+        (package / "__init__.py").touch()
+        (package.parent / "message.py").write_text("text = 'RELATIVE_IMPORT'\n")
+        (folder / "extra").mkdir()
+        (folder / "extra" / "helper.py").write_text("text = 'EXTRA_PATH'\n")
+        (package / "__main__.py").write_text(
+            "import sys, helper\n"
+            "from pathlib import Path\n"
+            "from ..message import text\n"
+            "assert Path.cwd() == Path(__file__).parents[3]\n"
+            "print(__package__, text, helper.text, sys.argv[1:])\n"
+        )
+        result = self.launch(folder, ini, "--", "--version", "forwarded arg")
+        assert_ok(result)
+        self.assertIn("outer.demo_pkg RELATIVE_IMPORT EXTRA_PATH ['configured arg', '--version', 'forwarded arg']",
+                      result.stdout)
+
+    def test_standalone_main_file_still_runs_as_a_script(self):
+        folder, ini = self.case("standalone", options={"exec_app_path": "__main__.py"})
+        (folder / "__main__.py").write_text("print('STANDALONE', __spec__)\n")
+        result = self.launch(folder, ini)
+        assert_ok(result)
+        self.assertIn("STANDALONE None", result.stdout)
+
     def test_config_resolution_and_gui_reset(self):
         folder, ini = self.case("relative-config", options={"GUI_CLI_HIDE_AFTER_SUCCESS": "true"})
         for executable in filter(None, [self.cli, self.gui]):
