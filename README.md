@@ -249,7 +249,7 @@ PyAppExec is driven by `pyappexec.ini`. Each operating system gets its own pair 
 | `app_id` | yes | Stable identifier (6–20 alphanumeric characters) used to scope per-app caches/virtualenvs. Keep this consistent across platforms. |
 | `config_root` | no | Root directory for cached state/venv. Defaults per-OS to a user data path (`~/Library/Application Support/PyAppExec/<app_id>` on macOS, `$XDG_DATA_HOME/pyappexec/<app_id>` or `~/.local/share/pyappexec/<app_id>` on Linux, `%LOCALAPPDATA%\\PyAppExec\\<app_id>` on Windows). |
 | `python_app_dir` | no | Directory that contains your Python project. Defaults to the INI file's directory. |
-| `exec_app_path` | yes | Entry-point script relative to `python_app_dir`, usually your `main.py`. |
+| `exec_app_path` | yes | Entry point relative to `python_app_dir`. Use `main.py` for a script or `demo_pkg/__main__.py` to run `python -m demo_pkg` with package-relative imports. |
 | `exec_app_args` | no | Extra arguments after the entry script. Quote individual values containing spaces. Empty quoted arguments and backslashes in Windows paths are preserved. Arguments after the launcher’s `--` are appended. |
 | `exec_env` | no | Semicolon-separated list of `KEY=VALUE` pairs that override environment variables for the launched app. Quote values containing semicolons. |
 | `requirements_file` | no | Relative path to the Python requirements file. If omitted, Python dependency installation is skipped. |
@@ -260,6 +260,8 @@ PyAppExec is driven by `pyappexec.ini`. Each operating system gets its own pair 
 | `log_level` | no | Minimum severity for console logs. Supports `trace`, `debug`, `info`, `warn`, `error`, `critical`, `off`. |
 
 The GUI installer auto-generates a valid `app_id` for you; override it if you want a specific identifier shared across platforms or releases.
+
+For a project with `exec_app_path = src/demo_pkg/__main__.py`, PyAppExec prepends `src` to the application's `PYTHONPATH` and runs `python -m demo_pkg` from the project directory. A top-level `__main__.py` runs as a standalone script.
 
 Example: `exec_env = APP_ENV=production;LOG_LEVEL="info"` injects two variables, while `exec_app_args = --profile default --no-telemetry` adds both flags after the entry script.
 

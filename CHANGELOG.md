@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Run package entry points such as `demo_pkg/__main__.py` and `src/demo_pkg/__main__.py` with `python -m` so relative imports work in installer-generated projects.
 - Automatically download a checksum-verified, application-managed Python interpreter when no compatible interpreter exists on Windows or macOS. Linux can also use a managed interpreter when package-manager installation is unavailable. The GUI provides interpreter selection, managed installation and retry actions, and the CLI supports explicit interpreter selection.
 - Use native Win32 controls for the Windows launcher and installer. The Windows builds use native executable resources and system cryptography APIs for embedded scripts and checksums. Windows distributions contain the runtime dependencies used by the selected launcher, and upgrades remove previously managed Qt and GLib files.
 
