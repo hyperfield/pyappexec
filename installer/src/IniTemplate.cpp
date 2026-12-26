@@ -1,3 +1,4 @@
+#include "PythonProject.hpp"
 #include "installer/IniTemplate.hpp"
 #include "AppPaths.hpp"
 
@@ -30,6 +31,7 @@ std::string IniTemplate::generate(const SettingsModel& settings, const Inspectio
         "requirement_1_standalone = \n"
         "requirement_1_install_dir = \n";
 
+    const auto entry = PythonEntry::fromField(inspection.suggestedExecPath);
     std::ostringstream ini;
     for (const char* os : {"Linux", "Windows", "MacOS"}) {
         ini << '[' << os << ":main]\n"
@@ -45,7 +47,9 @@ std::string IniTemplate::generate(const SettingsModel& settings, const Inspectio
             << "app_name = " << appName << '\n'
             << "config_root = \n"
             << "python_app_dir = .\n"
-            << "exec_app_path = " << inspection.suggestedExecPath << '\n'
+            << "exec_app_path = " << entry.path << '\n'
+            << "exec_module = " << entry.module << '\n'
+            << "exec_entry_point = " << entry.entryPoint << '\n'
             << "requirements_file = " << inspection.suggestedRequirementsPath << '\n'
             << "virtual_env_dir = \n"
             << "GUI = " << (settings.copyCliOnly ? "false" : "true") << '\n'

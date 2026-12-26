@@ -181,13 +181,27 @@ if(NOT WIN32 AND (BUILD_LAUNCHER OR BUILD_INSTALLER))
 endif()
 
 if(BUILD_LAUNCHER OR BUILD_INSTALLER)
+    # Both the installer and the launcher inspect metadata before Python is available.
+    find_package(tomlplusplus 3.4 CONFIG QUIET)
+    if(NOT TARGET tomlplusplus::tomlplusplus)
+        include(FetchContent)
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
+        FetchContent_Declare(tomlplusplus
+            URL https://codeload.github.com/marzer/tomlplusplus/tar.gz/refs/tags/v3.4.0
+            URL_HASH SHA256=8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155)
+        FetchContent_MakeAvailable(tomlplusplus)
+    endif()
     add_library(pyappexec_config STATIC
+        lib/PythonProject.cpp
         lib/INIReader.cpp
         lib/SpecConfig.cpp
         lib/AppPaths.cpp
         lib/FileUtils.cpp
     )
     target_include_directories(pyappexec_config PUBLIC include)
+    target_link_libraries(pyappexec_config PRIVATE tomlplusplus::tomlplusplus)
     if(WIN32)
         target_link_libraries(pyappexec_config PUBLIC bcrypt)
     else()

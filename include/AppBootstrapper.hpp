@@ -3,6 +3,7 @@
 
 #include "AppPaths.hpp"
 #include "PythonManager.hpp"
+#include "PythonProject.hpp"
 #include "SpecConfig.hpp"
 #include "Utils.hpp"
 #include <filesystem>
@@ -72,6 +73,9 @@ private:
     std::filesystem::path requestedPython_;
     PythonInstallMode pythonMode_;
     bool autoInstallPython_{true};
+    PythonEntry entry_;
+    std::string entryName_;
+    std::optional<PythonProject> project_;
     std::filesystem::path exec_app_path;
     std::filesystem::path requirements_file;
     std::vector<std::string> exec_app_args;

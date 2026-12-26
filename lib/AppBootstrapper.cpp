@@ -83,6 +83,18 @@ std::string takeSearchPath(Utils::Environment& environment, const std::string& n
     return value;
 }
 
+void addSourceRoot(const fs::path& appDir, Utils::Environment& environment)
+{
+    if (fs::is_directory(appDir / "src") && !fs::is_regular_file(appDir / "src" / "__init__.py")) {
+        auto path = AppPaths::toUtf8(appDir / "src");
+        const auto existing = takeSearchPath(environment, "PYTHONPATH");
+        if (!existing.empty()) {
+            path += pathSeparator + existing;
+        }
+        environment.emplace_back("PYTHONPATH", path);
+    }
+}
+
 std::string packageModule(const fs::path& relative, const fs::path& appDir, Utils::Environment& environment)
 {
     if (relative.filename() != "__main__.py" || !relative.has_parent_path()) {
@@ -108,12 +120,7 @@ std::string packageModule(const fs::path& relative, const fs::path& appDir, Util
         module += name;
     }
     if (srcLayout) {
-        auto path = AppPaths::toUtf8(appDir / "src");
-        const auto existing = takeSearchPath(environment, "PYTHONPATH");
-        if (!existing.empty()) {
-            path += pathSeparator + existing;
-        }
-        environment.emplace_back("PYTHONPATH", path);
+        addSourceRoot(appDir, environment);
     }
     return module;
 }
@@ -229,6 +236,18 @@ bool hashRequirements(const fs::path& path, std::set<fs::path>& visited, std::st
 
 std::string requirementInputs(const fs::path& path)
 {
+    if (path.filename() == "pyproject.toml") {
+        // TOML strings may contain pip flags. Hash the manifest as a whole
+        // instead of interpreting its lines as pip requirements.
+        std::string material = "pyproject-v1\n" + AppPaths::toUtf8(path) + "\n" + Utils::sha256(path);
+        for (const auto* name : {"setup.cfg", "setup.py"}) {
+            const auto file = path.parent_path() / name;
+            if (fs::is_regular_file(file)) {
+                material += std::string("\n") + name + "=" + Utils::sha256(file);
+            }
+        }
+        return Utils::sha256Text(material);
+    }
     std::set<fs::path> visited;
     std::string material;
     return hashRequirements(path, visited, material) ? Utils::sha256Text(material) : std::string{};
@@ -334,13 +353,43 @@ void AppBootstrapper::parseConfig()
     if (!fs::is_directory(state_.appDir)) {
         throw std::runtime_error("Configured python_app_dir does not exist: " + AppPaths::toUtf8(state_.appDir));
     }
-    exec_app_path = AppPaths::resolve(specConfig.get_value(section, "exec_app_path", true), state_.appDir);
-    if (!fs::is_regular_file(exec_app_path) && !fs::is_directory(exec_app_path)) {
+    entry_ = PythonEntry::read(specConfig, section);
+    exec_app_path = AppPaths::resolve(entry_.path, state_.appDir);
+    if (!exec_app_path.empty() && !fs::is_regular_file(exec_app_path) && !fs::is_directory(exec_app_path)) {
         throw std::runtime_error("Application entry point does not exist: " + AppPaths::toUtf8(exec_app_path));
     }
     requirements_file = AppPaths::resolve(specConfig.get_value(section, "requirements_file"), state_.appDir);
     if (!requirements_file.empty() && !fs::is_regular_file(requirements_file)) {
-        throw std::runtime_error("Requirements file not found: " + AppPaths::toUtf8(requirements_file));
+        throw std::runtime_error("Dependency file not found: " + AppPaths::toUtf8(requirements_file));
+    }
+    entryName_ = entry_.entryPoint;
+    const bool namedScript = !entryName_.empty() && entryName_.find(':') == std::string::npos;
+    const bool installFromProject = requirements_file.filename() == "pyproject.toml";
+    if (installFromProject || namedScript) {
+        // A project can use requirements.txt alongside its published scripts.
+        const auto manifest = installFromProject ? requirements_file : state_.appDir / "pyproject.toml";
+        auto metadata = PythonProject::load(manifest);
+        if (!metadata.hasMetadata) {
+            throw std::runtime_error("pyproject.toml needs [project], [build-system] or [tool.poetry] metadata.");
+        }
+        if (!metadata.requiresPython.empty()) {
+            pythonVersion_.intersect(PythonVersionConstraint::parse(metadata.requiresPython));
+        }
+        if (namedScript) {
+            const auto found = metadata.scripts.find(entryName_);
+            if (found == metadata.scripts.end()) {
+                throw std::runtime_error("Unknown pyproject.toml entry point: " + entryName_);
+            }
+            entry_.entryPoint = found->second;
+        }
+        if (installFromProject) {
+            if (!metadata.installPackage && metadata.dependencies.empty()) {
+                // A source-only project needs neither pip nor a dependency cache.
+                requirements_file.clear();
+            } else {
+                project_ = std::move(metadata);
+            }
+        }
     }
     exec_app_args = Utils::parseArguments(specConfig.get_value(section, "exec_app_args"));
     exec_app_env = parseEnvironmentAssignments(specConfig.get_value(section, "exec_env"));
@@ -680,7 +729,7 @@ bool AppBootstrapper::installPythonDependencies()
         return true;
     }
     if (isRequirementsStateCurrent(computeRequirementsSignature())) {
-        spdlog::info("Python dependencies already installed; requirements file unchanged.");
+        spdlog::info("Python dependencies already installed; dependency inputs unchanged.");
         return true;
     }
     fs::remove(getRequirementsStateFile());
@@ -690,10 +739,21 @@ bool AppBootstrapper::installPythonDependencies()
     } catch (const std::exception&) {
         // Pip will report invalid input during installation.
     }
-    if (Utils::runProcess(AppPaths::venvPython(state_),
-                          {"-I", "-m", "pip", "install", "--disable-pip-version-check", "-r",
-                           AppPaths::toUtf8(requirements_file)},
-                          state_.appDir, "install Python dependencies", processEnvironment()) != 0) {
+    std::vector<std::string> args{"-I", "-m", "pip", "install", "--disable-pip-version-check"};
+    auto directory = state_.appDir;
+    if (!project_) {
+        args.insert(args.end(), {"-r", AppPaths::toUtf8(requirements_file)});
+    } else if (project_->installPackage) {
+        // Let the declared backend supply package metadata and dynamic dependencies.
+        directory = requirements_file.parent_path();
+        args.insert(args.end(), {"--editable", AppPaths::toUtf8(directory)});
+    } else {
+        directory = requirements_file.parent_path();
+        args.push_back("--");
+        args.insert(args.end(), project_->dependencies.begin(), project_->dependencies.end());
+    }
+    if (Utils::runProcess(AppPaths::venvPython(state_), args, directory,
+                          "install Python dependencies", processEnvironment()) != 0) {
         return false;
     }
     if (!inputs.empty()) {
@@ -1081,14 +1141,28 @@ int AppBootstrapper::launchPythonApp(const std::vector<std::string>& forwardedAr
 #else
     detachAfterLaunch = false;
 #endif
-    std::error_code ec;
-    const auto relative = fs::relative(exec_app_path, state_.appDir, ec);
     auto environment = processEnvironment(true);
     std::vector<std::string> args;
-    if (auto module = ec ? std::string{} : packageModule(relative, state_.appDir, environment); !module.empty()) {
-        args = {"-m", module};
+    if (!entry_.module.empty() || !entry_.entryPoint.empty()) {
+        addSourceRoot(state_.appDir, environment);
+        if (!entry_.module.empty()) {
+            args = {"-m", entry_.module};
+        } else {
+            // Keep project data in argv. EntryPoint.load resolves dotted attributes.
+            static constexpr auto invoke =
+                "import sys; from importlib.metadata import EntryPoint; "
+                "target = sys.argv.pop(1); sys.argv.pop(0); "
+                "sys.exit(EntryPoint(sys.argv[0], target, 'console_scripts').load()())";
+            args = {"-c", invoke, entry_.entryPoint, entryName_};
+        }
     } else {
-        args = {"--", AppPaths::toUtf8(ec ? exec_app_path : relative)};
+        std::error_code ec;
+        const auto relative = fs::relative(exec_app_path, state_.appDir, ec);
+        if (auto module = ec ? std::string{} : packageModule(relative, state_.appDir, environment); !module.empty()) {
+            args = {"-m", module};
+        } else {
+            args = {"--", AppPaths::toUtf8(ec ? exec_app_path : relative)};
+        }
     }
     args.insert(args.end(), exec_app_args.begin(), exec_app_args.end());
     args.insert(args.end(), forwardedArgs.begin(), forwardedArgs.end());
@@ -1096,7 +1170,7 @@ int AppBootstrapper::launchPythonApp(const std::vector<std::string>& forwardedAr
         [](const auto& entry) { return entry.first == "PYTHONUNBUFFERED"; })) {
         environment.emplace_back("PYTHONUNBUFFERED", "1");
     }
-    spdlog::info("Launching Python application ({})...", args[1]);
+    spdlog::info("Launching Python application ({})...", entryName_.empty() ? args[1] : entryName_);
     return Utils::runProcess(executable, args, state_.appDir, "run Python application",
                              environment, captureOutput, detachAfterLaunch);
 }

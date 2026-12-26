@@ -1,3 +1,4 @@
+#include "PythonProject.hpp"
 #include "gui/win32/NativeWindow.hpp"
 #include "installer/BinaryPackager.hpp"
 #include "installer/IniTemplate.hpp"
@@ -90,7 +91,7 @@ private:
 
         const std::array<const wchar_t*, FieldCount> labels{
             L"&Python project", L"&App name", L"&Launcher filename",
-            L"&Entry script", L"&Requirements (optional)", L"App &ID"
+            L"&Entry point", L"&Dependencies (optional)", L"App &ID"
         };
         for (int i = 0; i < FieldCount; ++i) {
             fields_[i].label = addControl(L"STATIC", labels[i], SS_LEFT);
@@ -101,6 +102,10 @@ private:
                 browse_ = addControl(L"BUTTON", L"&Browse...", BS_PUSHBUTTON | WS_TABSTOP, browseId);
             }
         }
+        SendMessageW(fields_[Entry].edit, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(L"Path, -m package, script:name or package.module:function"));
+        SendMessageW(fields_[Requirements].edit, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(L"requirements.txt or pyproject.toml"));
         setText(fields_[AppId].edit, generateAppId());
 
         hide_ = addControl(L"BUTTON", L"Hide GUI/CLI after successful runs", BS_AUTOCHECKBOX | WS_TABSTOP);
@@ -215,10 +220,13 @@ private:
                 hide = lowerAscii(hide);
                 win32ui::setChecked(hide_, hide == "1" || hide == "true" || hide == "yes" || hide == "on");
                 const auto state = AppPaths::stateFromConfig(config);
-                const auto entry = AppPaths::resolve(config.get_value(section, "exec_app_path"), state.appDir);
+                const auto target = PythonEntry::read(config, section);
+                const auto entry = AppPaths::resolve(target.path, state.appDir);
                 const auto requirements = AppPaths::resolve(config.get_value(section, "requirements_file"), state.appDir);
                 if (!entry.empty()) {
                     setText(fields_[Entry].edit, relativePath(entry, root));
+                } else {
+                    setText(fields_[Entry].edit, target.field());
                 }
                 setText(fields_[Requirements].edit, relativePath(requirements, root));
             } catch (const std::exception& error) {
@@ -281,14 +289,14 @@ private:
         InspectionResult inspection = inspector_.inspect(settings.projectPath);
         inspection.suggestedExecPath = fieldText(fields_[Entry].edit);
         inspection.suggestedRequirementsPath = fieldText(fields_[Requirements].edit);
-        if (inspection.suggestedExecPath.empty() ||
-            !fs::is_regular_file(project / AppPaths::fromUtf8(inspection.suggestedExecPath))) {
-            warning(L"Missing entry point", L"Specify an existing Python entry script.");
+        const auto target = PythonEntry::fromField(inspection.suggestedExecPath);
+        if (!target.valid() || (!target.path.empty() && !fs::is_regular_file(project / AppPaths::fromUtf8(target.path)))) {
+            warning(L"Missing entry point", L"Enter a script path, -m package, script:name or module:function.");
             return;
         }
         if (!inspection.suggestedRequirementsPath.empty() &&
             !fs::is_regular_file(project / AppPaths::fromUtf8(inspection.suggestedRequirementsPath))) {
-            warning(L"Missing requirements file", L"Choose an existing requirements file or leave the field empty.");
+            warning(L"Missing requirements file", L"Choose requirements.txt, pyproject.toml or another existing requirements file.");
             return;
         }
 

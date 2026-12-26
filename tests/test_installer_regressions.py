@@ -50,6 +50,49 @@ class InstallerTests(unittest.TestCase):
         assert_ok(result)
         self.assertIn("APP_RAN", result.stdout)
 
+    def test_gui_script_with_exported_requirements(self):
+        folder = self.root / "gui-project"
+        folder.mkdir()
+        (folder / "main.py").write_text("raise RuntimeError('wrong entry')\n")
+        (folder / "requirements.txt").write_text("# exported lock\n")
+        (folder / "pyproject.toml").write_text(
+            "[project]\nname = 'desktop'\nversion = '1.0'\n"
+            "[project.gui-scripts]\nrun-desktop = 'desktop.ui:start'\n"
+        )
+        assert_ok(self.install(folder, cli_only=True))
+        text = (folder / "pyappexec.ini").read_text()
+        self.assertIn("exec_entry_point = run-desktop\n", text)
+        self.assertIn("requirements_file = requirements.txt\n", text)
+        self.assertNotIn("exec_app_path = main.py", text)
+
+    def test_pyproject_script_installation(self):
+        folder = self.root / "modern project"
+        package = folder / "src" / "demo"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "message.py").write_text("text = 'SCRIPT_RAN'\n")
+        (package / "cli.py").write_text(
+            "import sys\nfrom .message import text\n"
+            "def start():\n"
+            "    print(text, sys.argv)\n"
+        )
+        (folder / "pyproject.toml").write_text(
+            "[project]\nname = 'demo-tool'\nversion = '1.0'\n"
+            "requires-python = '>=3.10,<4.0'\ndependencies = []\n"
+            "[project.scripts]\nother = 'demo.cli:other'\n'demo-tool' = 'demo.cli:start'\n"
+        )
+        assert_ok(self.install(folder, cli_only=True))
+        ini = folder / "pyappexec.ini"
+        self.assertIn("exec_entry_point = demo-tool\n", ini.read_text())
+        self.assertIn("requirements_file = pyproject.toml\n", ini.read_text())
+        if OS_PREFIX == "MacOS":
+            launcher = folder / "launcher.app" / "Contents" / "MacOS" / "launcher"
+        else:
+            launcher = folder / ("launcher" + SUFFIX)
+        result = run([launcher, "--config", ini, "--", "first arg", "--help"], cwd=self.root, env=self.env)
+        assert_ok(result)
+        self.assertIn("SCRIPT_RAN ['demo-tool', 'first arg', '--help']", result.stdout)
+
     def test_installed_package_supports_relative_imports(self):
         folder = self.root / "demo-pkg"
         package = folder / "demo_pkg"

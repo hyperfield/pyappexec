@@ -1,3 +1,4 @@
+#include "PythonProject.hpp"
 #include "installer/InstallerWindow.hpp"
 
 #include "AppMetadata.hpp"
@@ -74,13 +75,15 @@ InstallerWindow::InstallerWindow(QWidget* parent) : QMainWindow(parent)
     exeRow.browseButton->hide();
     layout->addWidget(exeRow.container);
 
-    BrowseRow entryRow = createBrowseRow(tr("Entry script (relative to project):"), central);
+    BrowseRow entryRow = createBrowseRow(tr("Entry point:"), central);
     entryPointEdit_ = entryRow.lineEdit;
+    entryPointEdit_->setPlaceholderText(tr("Path, -m package, script:name or package.module:function"));
     entryRow.browseButton->hide();
     layout->addWidget(entryRow.container);
 
-    BrowseRow requirementsRow = createBrowseRow(tr("Requirements file (optional):"), central);
+    BrowseRow requirementsRow = createBrowseRow(tr("Dependencies (optional):"), central);
     requirementsEdit_ = requirementsRow.lineEdit;
+    requirementsEdit_->setPlaceholderText(tr("requirements.txt or pyproject.toml"));
     requirementsRow.browseButton->hide();
     layout->addWidget(requirementsRow.container);
 
@@ -224,10 +227,13 @@ void InstallerWindow::refreshInspection()
             }
             const auto state = AppPaths::stateFromConfig(ini);
             const QDir projectDir(project);
-            const auto entry = AppPaths::resolve(ini.get_value(section, "exec_app_path"), state.appDir);
+            const auto target = PythonEntry::read(ini, section);
+            const auto entry = AppPaths::resolve(target.path, state.appDir);
             const auto requirements = AppPaths::resolve(ini.get_value(section, "requirements_file"), state.appDir);
             if (!entry.empty()) {
                 entryPointEdit_->setText(projectDir.relativeFilePath(QString::fromStdString(AppPaths::toUtf8(entry))));
+            } else {
+                entryPointEdit_->setText(QString::fromStdString(target.field()));
             }
             requirementsEdit_->setText(requirements.empty() ? QString{} :
                 projectDir.relativeFilePath(QString::fromStdString(AppPaths::toUtf8(requirements))));
@@ -304,14 +310,14 @@ void InstallerWindow::handleInstall()
     inspection.suggestedExecPath = entryPointEdit_->text().trimmed().toStdString();
     inspection.suggestedRequirementsPath = requirementsEdit_->text().trimmed().toStdString();
     const QDir project(QString::fromStdString(settings.projectPath));
-    if (inspection.suggestedExecPath.empty() ||
-        !QFileInfo(project.filePath(QString::fromStdString(inspection.suggestedExecPath))).isFile()) {
-        QMessageBox::warning(this, tr("Missing entry point"), tr("Specify an existing Python entry script."));
+    const auto target = PythonEntry::fromField(inspection.suggestedExecPath);
+    if (!target.valid() || (!target.path.empty() && !QFileInfo(project.filePath(QString::fromStdString(target.path))).isFile())) {
+        QMessageBox::warning(this, tr("Missing entry point"), tr("Enter a script path, -m package, script:name or module:function."));
         return;
     }
     if (!inspection.suggestedRequirementsPath.empty() &&
         !QFileInfo(project.filePath(QString::fromStdString(inspection.suggestedRequirementsPath))).isFile()) {
-        QMessageBox::warning(this, tr("Missing requirements file"), tr("Choose an existing requirements file or leave the field empty."));
+        QMessageBox::warning(this, tr("Missing requirements file"), tr("Choose requirements.txt, pyproject.toml or another existing requirements file."));
         return;
     }
     IniTemplate iniTemplate;

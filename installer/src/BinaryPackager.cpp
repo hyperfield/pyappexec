@@ -1,3 +1,4 @@
+#include "PythonProject.hpp"
 #include "installer/BinaryPackager.hpp"
 #include "AppMetadata.hpp"
 #include "AppPaths.hpp"
@@ -795,16 +796,16 @@ QString rewriteBundledIni(const QString& original, const QDir& project)
     const auto state = AppPaths::stateFromConfig(config);
     const auto root = pathOf(project.absolutePath());
     const std::string section = "MacOS:main";
-    const auto entry = AppPaths::resolve(config.get_value(section, "exec_app_path", true), state.appDir);
+    const auto entry = AppPaths::resolve(PythonEntry::read(config, section).path, state.appDir);
     const auto requirements = AppPaths::resolve(config.get_value(section, "requirements_file"), state.appDir);
-    if (!AppPaths::contains(root, state.appDir) || !AppPaths::contains(root, entry) ||
+    if (!AppPaths::contains(root, state.appDir) || (!entry.empty() && !AppPaths::contains(root, entry)) ||
         (!requirements.empty() && !AppPaths::contains(root, requirements))) {
         failQt(QObject::tr("The bundled entry point and requirements must belong to the selected project."));
     }
     QMap<QString, QString> replacements{
         {QStringLiteral("python_app_dir"), QStringLiteral("../Resources/app/") +
             textOf(AppPaths::normalize(state.appDir).lexically_relative(AppPaths::normalize(root)))},
-        {QStringLiteral("exec_app_path"), textOf(fs::relative(entry, state.appDir))},
+        {QStringLiteral("exec_app_path"), entry.empty() ? QString{} : textOf(fs::relative(entry, state.appDir))},
         {QStringLiteral("requirements_file"), requirements.empty() ? QString{} : textOf(fs::relative(requirements, state.appDir))},
         {QStringLiteral("config_root"), QString{}},
         {QStringLiteral("virtual_env_dir"), QString{}}

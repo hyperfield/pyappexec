@@ -1,3 +1,4 @@
+#include "PythonProject.hpp"
 #include "installer/ProjectInspector.hpp"
 #include "installer/SettingsModel.hpp"
 #include "AppPaths.hpp"
@@ -82,6 +83,35 @@ InspectionResult ProjectInspector::inspect(const std::string& projectRoot) const
     std::string packageName = result.suggestedAppName;
     std::replace(packageName.begin(), packageName.end(), '-', '_');
 
+    if (isFile(root / "requirements.txt")) {
+        result.suggestedRequirementsPath = "requirements.txt";
+    }
+    if (isFile(root / "pyproject.toml")) {
+        try {
+            const auto metadata = PythonProject::load(root / "pyproject.toml");
+            if (metadata.hasMetadata && result.suggestedRequirementsPath.empty()) {
+                result.suggestedRequirementsPath = "pyproject.toml";
+            }
+            if (const auto script = metadata.preferredScript(); !script.empty()) {
+                result.suggestedExecPath = "script:" + script;
+                return result;
+            }
+            if (!metadata.scripts.empty()) {
+                std::string choices;
+                for (const auto& item : metadata.scripts) {
+                    choices += " script:" + item.first;
+                }
+                result.notes.push_back("Multiple entry points found. Choose one of" + choices);
+                return result;
+            }
+        } catch (const std::exception& error) {
+            result.notes.push_back(error.what());
+        }
+    }
+    if (result.suggestedRequirementsPath.empty()) {
+        result.notes.push_back("No dependency manifest selected.");
+    }
+
     const std::vector<std::string> candidates{
         "src/" + packageName + "/__main__.py",
         packageName + "/__main__.py",
@@ -103,12 +133,7 @@ InspectionResult ProjectInspector::inspect(const std::string& projectRoot) const
         result.suggestedExecPath = findEntry(root, "main.py", root);
     }
     if (result.suggestedExecPath.empty()) {
-        result.notes.push_back("Could not automatically locate an entry point. Specify the Python script.");
-    }
-    if (isFile(root / "requirements.txt")) {
-        result.suggestedRequirementsPath = "requirements.txt";
-    } else {
-        result.notes.push_back("requirements.txt not found; dependency installation will be skipped.");
+        result.notes.push_back("Could not automatically locate an entry point. Enter a script path, -m module, or module:function.");
     }
     return result;
 }

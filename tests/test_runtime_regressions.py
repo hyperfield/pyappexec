@@ -165,6 +165,100 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(venv.exists())
         self.assertTrue((development / "keep").exists())
 
+    def test_explicit_module_and_callable_launch(self):
+        for index, entry in enumerate(({"exec_module": "demo.command"},
+                                       {"exec_entry_point": "demo.command:Commands.start"})):
+            folder, ini = self.case(f"module-{index}", options={
+                "exec_app_path": "", "exec_app_args": '"configured arg"', **entry,
+            })
+            package = folder / "src" / "demo"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            (package / "message.py").write_text("value = 'SOURCE_RAN'\n")
+            (package / "command.py").write_text(
+                "import sys\nfrom .message import value\n"
+                "class Commands:\n"
+                "    @staticmethod\n"
+                "    def start():\n"
+                "        print(value, __package__, sys.argv[1:])\n"
+                "        return 7\n"
+                "if __name__ == '__main__': raise SystemExit(Commands.start())\n"
+            )
+            result = self.launch(folder, ini, "--", "--version", "last arg")
+            self.assertEqual(result.returncode, 7, result.stdout)
+            self.assertIn("SOURCE_RAN demo ['configured arg', '--version', 'last arg']", result.stdout)
+
+    def test_pyproject_dependencies_and_cache(self):
+        folder, ini = self.case("project dependencies", new_venv=True, options={
+            "requirements_file": "pyproject.toml",
+        })
+        manifest = folder / "pyproject.toml"
+        manifest.write_text("[project]\nname = 'hello'\nversion = '1.0'\n"
+                            "dependencies = [\n  'pip>=1', # already present\n"
+                            "  \"missing-demo-package; python_version < '2'\",\n]\n")
+        assert_ok(self.launch(folder, ini))
+        second = self.launch(folder, ini)
+        assert_ok(second)
+        self.assertIn("already installed", second.stdout)
+        manifest.write_text(manifest.read_text().replace("pip>=1", "missing-demo-package==0.0.0"))
+        failed = self.launch(folder, ini)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("missing-demo-package", failed.stdout)
+        self.assertNotIn("APP_RAN", failed.stdout)
+        self.assertFalse((folder / "state" / "venv" / ".pyappexec_requirements_state").exists())
+
+    def test_pyproject_installs_build_backend_package_offline(self):
+        folder, ini = self.case("editable package", new_venv=True, options={
+            "requirements_file": "pyproject.toml", "exec_app_path": "", "exec_module": "local_fixture",
+        })
+        # An in-tree backend exercises real pip build isolation without an index or setuptools.
+        (folder / "pyproject.toml").write_text(
+            "[build-system]\nrequires = []\nbuild-backend = 'backend'\nbackend-path = ['.']\n"
+            "[project]\nname = 'local-fixture'\nversion = '1.0'\n"
+        )
+        (folder / "backend.py").write_text(
+            "from pathlib import Path\n"
+            "from zipfile import ZipFile\n"
+            "def build_editable(wheel_directory, config_settings=None, metadata_directory=None):\n"
+            "    wheel = 'local_fixture-1.0-py3-none-any.whl'\n"
+            "    info = 'local_fixture-1.0.dist-info/'\n"
+            "    with ZipFile(Path(wheel_directory) / wheel, 'w') as archive:\n"
+            "        archive.writestr('local_fixture.pth', str(Path.cwd() / 'sources') + '\\n')\n"
+            "        archive.writestr(info + 'METADATA', 'Metadata-Version: 2.1\\nName: local-fixture\\nVersion: 1.0\\n')\n"
+            "        archive.writestr(info + 'WHEEL', 'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n"
+            "        archive.writestr(info + 'RECORD', '')\n"
+            "    return wheel\n"
+        )
+        (folder / "sources").mkdir()
+        module = folder / "sources" / "local_fixture.py"
+        module.write_text("print('BACKEND_INSTALLED')\n")
+        result = self.launch(folder, ini)
+        assert_ok(result)
+        self.assertIn("BACKEND_INSTALLED", result.stdout)
+        module.write_text("print('EDITABLE_SOURCE_UPDATED')\n")
+        again = self.launch(folder, ini)
+        assert_ok(again)
+        self.assertIn("EDITABLE_SOURCE_UPDATED", again.stdout)
+        self.assertIn("already installed", again.stdout)
+
+    def test_invalid_project_and_entry_points_stop_before_setup(self):
+        for index, (options, content, message) in enumerate((
+            ({"exec_module": "also_a_module"}, "", "exactly one"),
+            ({"exec_app_path": "", "exec_module": "-c"}, "", "exec_module"),
+            ({"exec_app_path": "", "exec_entry_point": "missing"}, "[project]\n", "missing"),
+            ({}, "[project\n", "Invalid pyproject.toml"),
+            ({}, "[project]\ndependencies = 'pip'\n", "dependencies"),
+            ({"python_version": "3.10-3.12"}, "[project]\nrequires-python = '>=3.13'\n", "requires-python"),
+        )):
+            with self.subTest(case=index):
+                folder, ini = self.case(f"invalid-project-{index}", new_venv=True,
+                                        options={"requirements_file": "pyproject.toml", **options})
+                (folder / "pyproject.toml").write_text(content or "[project]\n")
+                failed = self.launch(folder, ini, "--no-python-install")
+                self.assertNotEqual(failed.returncode, 0, failed.stdout)
+                self.assertIn(message, failed.stdout)
+                self.assertFalse((folder / "state" / "venv").exists())
+
     def test_python_version_pins_and_ranges(self):
         major, minor, patch = sys.version_info[:3]
         series = f"{major}.{minor}"
