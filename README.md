@@ -43,7 +43,7 @@ While PyInstaller, cx_Freeze and similar tools are excellent when you need a com
 - Allows per-platform `.ini` sections so Windows, macOS, and Linux can point at platform-specific scripts, download URLs, and tooling.
 - Automatically provisions a checksum-verified, application-managed Python runtime when a suitable interpreter is missing on Windows or macOS. Linux uses its supported package managers first and can fall back to a managed runtime on supported architectures.
 - Creates or reuses a per-project virtual environment and keeps a lightweight state file to avoid redundant `pip install` runs.
-- Installs Python package dependencies from a configurable requirements file inside the virtual environment.
+- Installs dependencies from `requirements.txt` or `pyproject.toml` inside the application virtual environment.
 - Downloads and, when possible, installs external tools, using integrity checks to avoid re-downloading unchanged files.
 - Launches the target Python entry point after the environment is ready, with stdout/stderr feedback in the terminal.
 - Accepts optional command-line arguments and environment overrides from the `.ini`.
@@ -58,7 +58,7 @@ While PyInstaller, cx_Freeze and similar tools are excellent when you need a com
 2. It resolves relative paths against the directory that contains the `.ini` file.
 3. If no suitable Python interpreter is found, PyAppExec downloads and verifies a compatible standalone CPython runtime from [python-build-standalone](https://github.com/astral-sh/python-build-standalone). It stores the runtime under the app's configuration root. Linux can use its supported system package managers first. Existing managed runtimes are reusable offline.
 4. A virtual environment is created (or reused) at the configured location.
-5. Python dependencies from `requirements.txt` (or whichever file you point to) are installed inside that environment. A signature file prevents redundant installs when the requirements file has not changed.
+5. PyAppExec installs the selected Python dependencies. It checks the manifest, interpreter and installed packages on subsequent launches to skip redundant installation.
 6. For each external requirement defined in the `.ini` file, PyAppExec checks whether it is already present and satisfies the minimum version. Missing dependencies are downloaded to the `distrib/` directory or installed via a custom command.
 7. Finally, the target Python script is invoked using the virtual environment's interpreter.
 
@@ -83,7 +83,7 @@ While PyInstaller, cx_Freeze and similar tools are excellent when you need a com
 To build the launcher you need:
 
 - A C++20 toolchain (GCC 11+, Clang 13+, or MSVC 19.30+).
-- CMake 3.16 or newer.
+- CMake 3.16 or newer. Install `tomlplusplus` 3.4 locally for offline builds. Otherwise CMake fetches the checksum-pinned 3.4.0 header-only parser during configuration.
 - `pkg-config` and the development headers for `gio-2.0` (GLib) on Linux and macOS. These provide `glib-compile-resources` and the GIO runtime. On macOS install them with `brew install glib libffi zlib`.
 - Qt 6 (Widgets module) headers and libraries for GUI builds on Linux and macOS. Windows uses the native controls supplied by the Windows SDK.
 - nlohmann/json headers for the installer (a header-only dependency).
@@ -183,6 +183,8 @@ On macOS, if you distribute PyAppExec inside an `.app` bundle, launch flags (for
 
 - `--config /path/to/pyappexec.ini` - override the config discovery logic described above.
 - `--reset-gui` - clear the persisted hide-GUI preference.
+- `--repair-venv` - rebuild the app-owned virtual environment, reinstall configured dependencies and run the application.
+- `--clear-cache` - remove the app's cached download archives and their checksums, then exit.
 - `--reset-venv` - remove the configured managed virtual environment and exit. Close the running Python application before resetting it.
 - `--no-gui` - run in the terminal.
 - `--python /path/to/python` - use a particular interpreter when creating or repairing the virtual environment.
@@ -201,12 +203,20 @@ On macOS, if you distribute PyAppExec inside an `.app` bundle, launch flags (for
 
 PyAppExec ships with an optional graphical installer that can scaffold a launcher/INI for an existing Python project. Build it via `cmake --build build --parallel --target pyappexec_installer` (or leave `-DBUILD_INSTALLER=ON`, which is the default). The installer stages changes, tracks installed artifacts and checks for filename conflicts. It allows you to:
 
-- Browse to a Python project root and auto-detect the entry point and requirements file.
+- Browse to a Python project root to detect scripts, package commands and dependency files.
 - Pick an application name and the name of the copied launcher binary (the PyAppExec executable is copied and renamed accordingly).
 - Choose the CLI-only launcher on Linux, Windows or macOS to distribute the command-line bootstrapper.
 - On macOS, optionally provide a high-resolution PNG/ICNS icon (otherwise the default PyAppExec icon is used) and the installer will bake it into the generated `.app` bundle.
 - Generate a starter `pyappexec.ini` for Linux/Windows/macOS with the common defaults (including the “hide GUI after successful runs” flag).
 - Open the generated INI in your default editor so you can tweak paths before shipping (the installer simply provides a solid baseline).
+
+#### Updating or repairing an existing installation
+
+Close the running application. Open the new installer, select the project directory containing `pyappexec.ini`, then choose **Update / Repair**. You can use the same action to restore a missing launcher or runtime file.
+
+The installer keeps the original INI byte for byte, including comments, custom sections and platform-specific settings. It preserves application state, the Python environment and project files. With a current installation manifest it restores the recorded launcher name and GUI or CLI mode. For older installations, check the launcher name and CLI preference before continuing. The installer refuses to replace conflicting unrelated files.
+
+Use **Install** to regenerate the INI from the form. This requires confirmation when a configuration already exists. If the INI is missing, restore a backup or use **Install** to create a new one.
 
 **Packaging the installer as a macOS `.app`**
 
@@ -223,14 +233,36 @@ PyAppExec ships with an optional graphical installer that can scaffold a launche
 
 ### GUI mode
 
-Set `GUI = true` under the relevant `[<OS>:main]` section to open the graphical launcher. Windows uses native Win32 controls with system visual styles and DPI scaling. Linux and macOS use Qt Widgets. The GUI captures setup and Python process output, shows progress, and displays error dialogs. The window title includes the Python application name followed by “(via PyAppExec)”. After a successful run, select “Hide GUI after successful runs” to save a preference for that application. A later failure clears that preference. The Help menu provides application information and attribution. Pass `--no-gui` or set `GUI = false` to use CLI mode. Use `--config /path/to/pyappexec.ini` to select a configuration and `--reset-gui` to clear a saved GUI suppression preference.
+Set `GUI = true` in the main section for your OS. Windows uses native Win32 controls. Linux and macOS use Qt Widgets. The window displays setup progress, output and recovery actions.
 
-If setup fails, the window offers **Retry**, **Install Python**, **Choose Python** and **Python downloads**. Installing Python acquires a compatible managed runtime, and choosing an existing interpreter reruns setup with that interpreter. The output from previous attempts remains available in the log.
+For a desktop app, select **Close setup when the application starts** in the installer, or set the following in the INI.
+
+```ini
+GUI = true
+GUI_CLOSE_AFTER_LAUNCH = true
+```
+
+The bootstrap window closes after setup and process creation succeed. PyAppExec watches for immediate startup errors for 750 ms. A nonzero exit during that interval leaves the recovery window open. A long-running application continues independently. Exit code zero from the launcher reports a successful handoff. Later crashes and exit codes belong to the application. Use `GUI_CLOSE_AFTER_LAUNCH = false` (the default) to monitor the entire run, or `--no-gui` for a terminal launch.
+
+The **Hide setup on future runs** checkbox and `GUI_CLI_HIDE_AFTER_SUCCESS` control the saved preference separately. Use `--reset-gui` to display setup again. Use `--config /path/to/pyappexec.ini` to select a different INI.
+
+#### Troubleshooting a failed launch
+
+| Action | What happens |
+| --- | --- |
+| **Retry** | Reload the INI and try again with the selected interpreter and original app arguments. |
+| **Open Logs** | Open the current setup log in your default viewer. In handoff mode, choose the setup or application log when both are available. |
+| **Repair Environment** | After confirmation, rebuild this app's managed virtual environment, reinstall configured dependencies and retry the launch. Close the app first. Manually installed packages may need reinstalling. If dependency installation fails, PyAppExec restores the previous environment. |
+| **Clear Cache** | After confirmation, delete this app's cached downloads and checksum files. The window stays open. Select **Retry** to run setup again. Downloads may require network access. |
+
+Clear Cache keeps extracted tools, bundled downloads, Python installations, virtual environments, logs and project files. It leaves shared and unowned caches alone. The recovery actions keep your INI and earlier output from this session.
+
+If Python itself is missing or incompatible, use **Install Python**, **Choose Python** or **Python downloads**.
 
 **Logging**
-- `log_console` and `log_level` in `[<OS>:main]` control console output; the GUI always captures stdout/stderr internally.
+- `log_console` and `log_level` in `[<OS>:main]` control console output; the GUI captures the setup worker output.
 - The launcher also writes rotating logs (5 MB x 3 files) under the user's log directory: `%LOCALAPPDATA%\PyAppExec\logs\pyappexec.log` on Windows, `~/Library/Logs/PyAppExec/pyappexec.log` on macOS, and `$XDG_STATE_HOME/pyappexec/pyappexec.log` or `~/.local/state/pyappexec/pyappexec.log` on Linux.
-- The GUI writes its combined output to `.pyappexec_gui.log` next to the selected INI, with a fallback to the app state directory if the project is read-only. GUI setup output is captured even when console logging is disabled. In CLI mode the Python application inherits terminal input, stdout and stderr, and its exit code is returned to the caller.
+- The GUI writes setup and monitored application output to `.pyappexec_gui.log` next to the selected INI, with a fallback to the app state directory if the project is read-only. GUI setup output is captured even when console logging is disabled. With automatic handoff, application stdout and stderr append to `<config_root>/.pyappexec_app.log` so the app can write after the window closes. In CLI mode the Python application inherits terminal input, stdout and stderr, and its exit code is returned to the caller.
 
 ## Configuration
 
@@ -241,7 +273,8 @@ PyAppExec is driven by `pyappexec.ini`. Each operating system gets its own pair 
 | Key | Required | Description |
 | --- | --- | --- |
 | `python_download_url` | no | Manual Python installer or download page. Defaults to the official Python downloads page and is available from the GUI after a setup failure. |
-| `python_min_ver` | yes | Minimum acceptable Python version (for example `3.10`). |
+| `python_version` | either | Python version or range. A nonempty value takes precedence over `python_min_ver`. |
+| `python_min_ver` | fallback | Minimum acceptable Python version when `python_version` is blank or omitted. Existing projects can keep `python_min_ver = 3.10`. |
 | `python_auto_install` | no | `true` (default) to provision Python when needed, or `false` to require an existing interpreter. |
 | `python_executable` | no | Explicit Python executable path, absolute or relative to the INI. A CLI `--python` path takes precedence. |
 | `python_install_url` | no | Optional URL for a specific portable Python archive (the `python-build-standalone` `install_only` layout, or a compatible archive). Configure `python_install_sha256` alongside it. |
@@ -249,12 +282,15 @@ PyAppExec is driven by `pyappexec.ini`. Each operating system gets its own pair 
 | `app_id` | yes | Stable identifier (6–20 alphanumeric characters) used to scope per-app caches/virtualenvs. Keep this consistent across platforms. |
 | `config_root` | no | Root directory for cached state/venv. Defaults per-OS to a user data path (`~/Library/Application Support/PyAppExec/<app_id>` on macOS, `$XDG_DATA_HOME/pyappexec/<app_id>` or `~/.local/share/pyappexec/<app_id>` on Linux, `%LOCALAPPDATA%\\PyAppExec\\<app_id>` on Windows). |
 | `python_app_dir` | no | Directory that contains your Python project. Defaults to the INI file's directory. |
-| `exec_app_path` | yes | Entry point relative to `python_app_dir`. Use `main.py` for a script or `demo_pkg/__main__.py` to run `python -m demo_pkg` with package-relative imports. |
+| `exec_app_path` | one entry | Script path relative to `python_app_dir`, such as `main.py` or `demo_pkg/__main__.py`. |
+| `exec_module` | one entry | Dotted package or module to run with `python -m`, such as `demo_pkg.cli`. |
+| `exec_entry_point` | one entry | Script name from `pyproject.toml` or a callable such as `demo_pkg.cli:main`. |
 | `exec_app_args` | no | Extra arguments after the entry script. Quote individual values containing spaces. Empty quoted arguments and backslashes in Windows paths are preserved. Arguments after the launcher’s `--` are appended. |
 | `exec_env` | no | Semicolon-separated list of `KEY=VALUE` pairs that override environment variables for the launched app. Quote values containing semicolons. |
-| `requirements_file` | no | Relative path to the Python requirements file. If omitted, Python dependency installation is skipped. |
+| `requirements_file` | no | Path to `pyproject.toml` or a pip requirements file relative to `python_app_dir`. Leave blank to skip dependency installation. |
 | `virtual_env_dir` | no | Directory to create the virtual environment in. If empty, defaults to `<config_root>/venv`. If relative, it is resolved against `python_app_dir`. |
 | `GUI` | no | `true` to open the graphical launcher, or `false` to use CLI mode. Users can also pass `--no-gui` at runtime to force CLI regardless of config. |
+| `GUI_CLOSE_AFTER_LAUNCH` | no | Set `true` for desktop apps to close the bootstrap window when Python starts. The default `false` waits for the application exit code. |
 | `GUI_CLI_HIDE_AFTER_SUCCESS` | no | `true` to automatically set the “hide GUI/CLI after successful runs” preference once a run succeeds; on Windows CLI builds it also closes the launcher console after the target app starts. |
 | `log_console` | no | `true` (default) to emit logs to stdout/stderr, `false` to silence console output (the GUI still captures logs internally). |
 | `log_level` | no | Minimum severity for console logs. Supports `trace`, `debug`, `info`, `warn`, `error`, `critical`, `off`. |
@@ -264,6 +300,22 @@ The GUI installer auto-generates a valid `app_id` for you; override it if you wa
 For a project with `exec_app_path = src/demo_pkg/__main__.py`, PyAppExec prepends `src` to the application's `PYTHONPATH` and runs `python -m demo_pkg` from the project directory. A top-level `__main__.py` runs as a standalone script.
 
 Example: `exec_env = APP_ENV=production;LOG_LEVEL="info"` injects two variables, while `exec_app_args = --profile default --no-telemetry` adds both flags after the entry script.
+
+### Python versions
+
+To support Python 3.10 through 3.12, set `python_version = 3.10-3.12` in the main section for each target OS. This includes every patch in 3.12 and excludes 3.13.
+
+| `python_version` | Accepted interpreters |
+| --- | --- |
+| `3.11.9` or `==3.11.9` | Exactly Python 3.11.9 |
+| `3.11` | Any 3.11 patch |
+| `3.10.4-3.12.2` | Both endpoints and every release between them |
+| `>=3.10,<3.13` | The 3.10, 3.11 and 3.12 series |
+| `>=3.11.5` | Python 3.11.5 or later |
+
+Use numeric versions with two or three components. Each comma-separated comparison must hold. Two-component bounds refer to the whole series, so `<=3.12` includes every 3.12 patch and `>3.12` starts at 3.13.0.
+
+PyAppExec checks the virtual environment, local interpreters, explicit selections and installation candidates against the same constraint. An exact patch may be absent from the current download feed. In that case use `--python` with a compatible interpreter or supply a matching archive and checksum with `python_install_url` and `python_install_sha256`.
 
 ### Requirements section
 
@@ -351,15 +403,37 @@ On Windows, optional `cmd_params` can be supplied to run silent installers.
 
 A macOS profile follows the same pattern with `[MacOS:main]` and `[MacOS:requirements]` sections; the sample `pyappexec.ini` shows how to point those entries at the same application while using a platform-appropriate Python installer URL and Homebrew-based FFmpeg installation command.
 
-### Working with `pyproject.toml`, Poetry, Pipenv, uv, etc.
+### Running a Python project
 
-PyAppExec installs dependencies by running `pip install -r <requirements_file>` inside the managed virtual environment. Projects that rely on `pyproject.toml`-only builds or external tooling can still be launched with a few extra steps:
+For a project with `src/demo/cli.py` and this `pyproject.toml`, the installer selects the `demo` command.
 
-- **Export a lock file**: most tools can emit a plain requirements file that PyAppExec can consume (`poetry export --without-hashes --format requirements.txt > requirements.txt`, `pipenv lock -r > requirements.txt`, `uv pip compile pyproject.toml -o requirements.txt`). Point `requirements_file` at the exported artifact and refresh it whenever dependencies change.
-- **Delegate to your tool**: instead of (or in addition to) `requirements_file`, set `exec_app_args` or wrap your entry point so the launcher runs `poetry run …`, `pipenv run …`, `uv run …`, etc. You can vendor the tool inside your project and install it via `requirements.txt` if needed.
-- **Custom bootstrap scripts**: complex setups (building optional wheels, applying migrations, downloading models) can be orchestrated by pointing `exec_app_path` at a bespoke `bootstrap.py` that shells out to Poetry/Pipenv/uv as required before launching your real app.
+```toml
+[project]
+name = "demo"
+version = "1.0"
+requires-python = ">=3.10,<3.13"
+dependencies = ["click>=8"]
 
-PyAppExec executes inside the configured virtual environment. If your tool manages environments internally, use a compatible environment at `virtual_env_dir` or ensure the tool works with the interpreter PyAppExec provisions.
+[project.scripts]
+demo = "demo.cli:main"
+```
+
+The generated main section includes these settings.
+
+```ini
+python_app_dir = .
+requirements_file = pyproject.toml
+exec_entry_point = demo
+```
+
+Set **exactly one** of `exec_app_path`, `exec_module` and `exec_entry_point`. Use `exec_module = demo.cli` to run `python -m demo.cli`. Use `exec_entry_point = demo.cli:main` to call a function directly. PyAppExec forwards configured arguments and arguments after `--` and propagates the exit code. For a `src/` layout it adds the source directory to `PYTHONPATH` and keeps the project as the working directory.
+
+In the installer's entry field, enter a file path, `-m demo.cli`, `script:demo` or `demo.cli:main`. The installer prefers the command matching the project name, then a sole declared command. If several commands remain, select one by typing its `script:name` in the field. Projects with both manifests default to `requirements.txt`. You can change the dependency field to `pyproject.toml`.
+
+- **Static dependencies** come from `[project].dependencies`. Pip evaluates version constraints, environment markers and direct references in the virtual environment.
+- **Packaged projects** with `[build-system]`, dynamic dependencies or Poetry metadata use `pip install --editable <project-directory>`. The build backend must support editable installs. Pip may need network access for build requirements. Use this option only for trusted projects, because installation can run backend code.
+- **Interpreter compatibility** combines `[project].requires-python` with the INI constraint when `pyproject.toml` supplies dependencies. Use the numeric comparisons described under Python versions.
+- **Lock files** can be exported to `requirements.txt` when your workflow requires a particular locked dependency set. PyAppExec consumes the selected manifest and leaves lock resolution to your packaging tool.
 
 ## Bundling External Artifacts
 
@@ -417,10 +491,10 @@ The test scripts live under `tests/` and can be extended as the project grows.
 
 ## Troubleshooting
 
-- **Python not detected or installation failed**: Use the GUI's Choose Python or Install Python actions, or run with `--python /absolute/path/to/python`. Check the minimum version and the launcher log. Use Retry after installing Python manually, or configure a verified portable archive if the default release feed is unavailable.
+- **Python not detected or installation failed**: Use the GUI's Choose Python or Install Python actions, or run with `--python /absolute/path/to/python`. Check the configured version constraint and the launcher log. Use Retry after installing Python manually, or configure a verified portable archive if the default release feed is unavailable.
 - **`glib-compile-resources` missing on Linux or macOS**: Install the GLib development tools package (`libglib2.0-dev-bin` on Debian/Ubuntu, `glib2` on Arch, `brew install glib` on macOS).
 - **External requirement download fails**: Verify the URL, ensure HTTPS certificates are trusted, and check that the host is reachable in your deployment environment.
-- **Virtual environment issues**: Close the application, then use `--reset-venv` or the generated reset helper. PyAppExec also repairs incomplete or incompatible managed environments.
+- **Virtual environment issues**: Close the app and choose **Repair Environment** to rebuild and retry. Use `--reset-venv` to remove the managed environment and exit.
 
 ## Contributing
 

@@ -9,7 +9,7 @@ The launcher can provision a compatible standalone CPython runtime automatically
 Virtual environment failures
 ----------------------------
 
-The launcher detects incomplete or incompatible managed environments and attempts to repair them. Close the application and use --reset-venv if you need to recreate the managed environment. A previous environment may be retained in a backup directory.
+Choose **Repair Environment** to rebuild the managed virtual environment, install configured dependencies and try again. If a downloaded archive is damaged, use **Clear Cache** and then **Retry**. Close the application and use --reset-venv if you need to recreate the managed environment. A previous environment may be retained in a backup directory.
 
 External tools
 --------------
@@ -19,4 +19,4 @@ Check the configured URL, SHA-256 digest and version check command. Downloads ar
 Logs
 ----
 
-The user-level rotating launcher log records provisioning progress. The GUI additionally saves its combined output to .pyappexec_gui.log next to the INI or in the application state directory.
+Choose **Open Logs** in the bootstrap window to open the active log file. The user-level rotating launcher log records provisioning progress. The GUI additionally saves its combined output to .pyappexec_gui.log next to the INI or in the application state directory.

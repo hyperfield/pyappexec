@@ -13,11 +13,11 @@ Managed Python runtimes are installed in <config_root>/python-runtime with check
 Dependency caching
 ------------------
 
-After successful pip installation, PyAppExec records a signature incorporating the requirements file, included requirements and constraints, the Python version and installed package versions. Changes invalidate the cache.
+PyAppExec checks the dependency manifest, interpreter version and installed packages before reusing a completed installation. For requirements files it also follows nested includes and constraints. For pyproject.toml it checks setup.cfg and setup.py when present.
 
 External download caches reside under <config_root>/distrib. You may also ship archives in a distrib directory beside the INI. Configure requirement_n_sha256 with a trusted SHA-256 digest for verification. Previously verified archives are reusable offline.
 
 Modern Python projects
 ----------------------
 
-For projects using Poetry, uv, Pipenv or another package manager, export a compatible requirements file or point the launcher at a project bootstrap script. The script runs in the configured virtual environment.
+Select pyproject.toml for project metadata and editable installs. For lock-file workflows use a pip-compatible export of the locked dependencies.

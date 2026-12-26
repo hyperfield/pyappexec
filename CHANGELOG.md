@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- Add Open Logs, Repair Environment and Clear Cache alongside Retry in the Windows and Qt launchers. Preserve the previous environment if dependency setup fails.
+
+- Let the bootstrap window close after application startup using `GUI_CLOSE_AFTER_LAUNCH`, with separate application output logging and recovery on immediate failure.
+
+- Add Update / Repair to restore launchers and runtime files while preserving the existing pyappexec.ini and application state.
+
+- Detect pyproject.toml dependencies and package scripts in the installer. Launch modules and named or direct Python callables from the managed environment.
+
+- Support exact Python versions and inclusive ranges such as `python_version = 3.10-3.12` during interpreter selection, installation and virtual environment reuse.
 - Run package entry points such as `demo_pkg/__main__.py` and `src/demo_pkg/__main__.py` with `python -m` so relative imports work in installer-generated projects.
 - Automatically download a checksum-verified, application-managed Python interpreter when no compatible interpreter exists on Windows or macOS. Linux can also use a managed interpreter when package-manager installation is unavailable. The GUI provides interpreter selection, managed installation and retry actions, and the CLI supports explicit interpreter selection.
 - Use native Win32 controls for the Windows launcher and installer. The Windows builds use native executable resources and system cryptography APIs for embedded scripts and checksums. Windows distributions contain the runtime dependencies used by the selected launcher, and upgrades remove previously managed Qt and GLib files.

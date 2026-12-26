@@ -9,9 +9,29 @@ The launcher looks for pyappexec.ini next to its executable or in the current di
 Main section
 ------------
 
-Each OS has a [<OS>:main] section. Set python_min_ver, a stable app_id and exec_app_path. Use python_app_dir to change the project directory. The requirements_file setting is optional. The launcher resolves config_root relative to the INI and virtual_env_dir relative to the Python application directory.
+Each OS has a [<OS>:main] section. Set python_version or python_min_ver, a stable app_id and one application entry point. Use python_app_dir to change the project directory. The requirements_file setting is optional. The launcher resolves config_root relative to the INI and virtual_env_dir relative to the Python application directory.
+
+Use ``python_version = 3.10-3.12`` for all Python 3.10, 3.11 and 3.12 releases. This is equivalent to ``>=3.10,<3.13``. A nonempty python_version overrides python_min_ver. If python_version is blank or absent, python_min_ver supplies the required minimum.
+
+* ``3.11`` selects the 3.11 series. ``3.11.9`` and ``==3.11.9`` select one exact patch.
+* ``3.10.4-3.12.2`` includes both endpoints.
+* Comma-separated comparisons must all hold. Use ``>=``, ``>``, ``<=`` or ``<``. A minor version covers the entire series, so ``<=3.12`` includes all 3.12 patches.
+
+The launcher checks local interpreters, explicit selections, existing virtual environments and downloaded runtimes. Invalid or contradictory constraints stop setup before installation. If the current managed release feed lacks a pinned patch, select an installed interpreter with ``--python`` or configure a matching archive and checksum.
 
 Set ``exec_app_path = demo_pkg/__main__.py`` to run ``python -m demo_pkg`` so that relative imports work. For ``src/demo_pkg/__main__.py``, PyAppExec adds the source directory to the front of the application's ``PYTHONPATH`` and keeps the project directory as the working directory. A top-level ``__main__.py`` runs as a standalone script.
+
+Choose one entry point per OS. Leave the other two settings blank.
+
+* ``exec_app_path = main.py`` runs a script.
+* ``exec_module = demo.cli`` runs ``python -m demo.cli``.
+* ``exec_entry_point = demo.cli:main`` invokes a callable. Use ``exec_entry_point = demo`` to resolve a command declared in the project's scripts or GUI scripts table.
+
+For explicit modules and callables the launcher adds the project's ``src`` directory to the import path when present. The project directory remains the working directory. Configured arguments are followed by arguments supplied after ``--``.
+
+Set ``requirements_file = pyproject.toml`` to read project metadata. Static project dependencies go to pip as separate arguments, including environment markers. Projects with a build system, dynamic dependencies or Poetry metadata use an editable install through the declared backend. Build backends can execute code and may download build dependencies. Use trusted projects with editable build support. PyAppExec checks ``requires-python`` against the INI version constraint. A manifest change invalidates cached dependency state.
+
+Use ``requirements_file = requirements.txt`` to install a pip export. The installer prefers this file when both manifests exist. Leave the field blank to skip dependency setup.
 
 Python installation is enabled by default (python_auto_install = true). The launcher can acquire a compatible standalone CPython runtime and store it under <config_root>/python-runtime. On Linux, supported system package managers are tried first. Set python_auto_install = false to use existing interpreters without installing Python. Set python_executable to a specific interpreter path, relative to the INI or absolute. A command-line --python path overrides that setting.
 
@@ -29,4 +49,6 @@ Supported archives are extracted into a staging directory and verified before re
 CLI and GUI
 -----------
 
-The GUI launcher is pyappexec and the CLI launcher is pyappexec_cli. Both support --config, --no-gui, --python, --managed-python, --no-python-install, --reset-gui, --reset-venv, --help and --version. Use --managed-python to select a managed interpreter and install one if necessary. Use --no-python-install to disable Python installation for the current run. Use GUI_CLI_HIDE_AFTER_SUCCESS = true to save a hide-GUI preference after a successful run. On Windows, the console launcher can detach the application when this option is enabled.
+The GUI launcher is pyappexec and the CLI launcher is pyappexec_cli. Both support --config, --no-gui, --python, --managed-python, --no-python-install, --reset-gui, --reset-venv, --help and --version. Use --managed-python to select a managed interpreter and install one if necessary. Use --no-python-install to disable Python installation for the current run. Use ``GUI_CLOSE_AFTER_LAUNCH = true`` to close setup once the Python app starts and allow it to run independently. This setting defaults to false. Use GUI_CLI_HIDE_AFTER_SUCCESS = true to save a hide-GUI preference after a successful run. On Windows, the console launcher can detach the application when this option is enabled.
+
+For recovery in a terminal, use ``--repair-venv`` to rebuild the app-owned environment and retry the launch, or ``--clear-cache`` to remove only this app's downloaded archives and checksums and exit. The existing ``--reset-venv`` option removes the configured environment and exits without recreating it.
