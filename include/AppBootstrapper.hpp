@@ -66,7 +66,7 @@ private:
     SpecConfig specConfig;
     AppPaths::State state_;
     std::string python_download_url;
-    std::string python_min_ver;
+    PythonVersionConstraint pythonVersion_;
     std::string python_install_url;
     std::string python_install_sha256;
     std::filesystem::path requestedPython_;

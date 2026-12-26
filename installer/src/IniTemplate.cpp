@@ -35,6 +35,8 @@ std::string IniTemplate::generate(const SettingsModel& settings, const Inspectio
         ini << '[' << os << ":main]\n"
             << "python_download_url = https://www.python.org/downloads/\n"
             << "python_min_ver = 3.10\n"
+            << "; python_version overrides python_min_ver. Examples: 3.11.9, 3.10-3.12, >=3.10,<3.13\n"
+            << "python_version = \n"
             << "python_auto_install = true\n"
             << "python_executable = \n"
             << "python_install_url = \n"

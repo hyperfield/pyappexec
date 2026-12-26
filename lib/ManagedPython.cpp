@@ -60,7 +60,7 @@ struct Release {
 };
 
 Download selectRelease(const fs::path& checksums, const std::string& target,
-                       const std::string& minimumVersion)
+                       const PythonVersionConstraint& required)
 {
     const std::regex filenamePattern("^cpython-([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3})\\+"
                                      "([0-9]{8})-" + target + "-install_only(_stripped)?\\.tar\\.gz$");
@@ -83,7 +83,7 @@ Download selectRelease(const fs::path& checksums, const std::string& target,
             continue;
         }
         const auto version = match.str(1) + "." + match.str(2) + "." + match.str(3);
-        if (!Utils::isVersionAtLeast(version, minimumVersion)) {
+        if (!required.matches(version)) {
             continue;
         }
         Release candidate{{std::stoul(match.str(1)), std::stoul(match.str(2)), std::stoul(match.str(3))},
@@ -103,7 +103,8 @@ Download selectRelease(const fs::path& checksums, const std::string& target,
         }
     }
     if (!best) {
-        throw std::runtime_error("No supported standalone Python " + minimumVersion + " or newer is available for " + target + ".");
+        throw std::runtime_error("No standalone Python matching " + required.description() +
+                                 " is available for " + target + " in the current release.");
     }
     auto filename = best->filename;
     filename.replace(filename.find('+'), 1, "%2B");
@@ -125,7 +126,7 @@ bool safeRuntimeRoot(const AppPaths::State& state, const fs::path& root)
            !AppPaths::contains(root, state.venv) && !AppPaths::contains(state.venv, root);
 }
 
-std::string validateRuntime(const fs::path& directory, const std::string& minimumVersion)
+std::string validateRuntime(const fs::path& directory, const PythonVersionConstraint& required)
 {
     const auto executable = executableIn(directory);
     if (!fs::is_regular_file(executable) || !AppPaths::contains(directory, executable)) {
@@ -133,8 +134,8 @@ std::string validateRuntime(const fs::path& directory, const std::string& minimu
     }
     const auto version = PythonManager::probeVersion(executable);
     if (!std::regex_match(version, std::regex("[0-9]+\\.[0-9]+\\.[0-9]+")) ||
-        !Utils::isVersionAtLeast(version, minimumVersion)) {
-        throw std::runtime_error("The downloaded Python does not satisfy version " + minimumVersion + ".");
+        !required.matches(version)) {
+        throw std::runtime_error("Downloaded Python " + version + " does not satisfy " + required.description() + ".");
     }
     // A managed interpreter needs to create virtual environments with pip,
     // and must resolve its own prefix inside the extracted runtime.
@@ -204,7 +205,7 @@ std::vector<std::filesystem::path> candidates(const AppPaths::State& state)
     return result;
 }
 
-std::filesystem::path install(const AppPaths::State& state, const std::string& minimumVersion,
+std::filesystem::path install(const AppPaths::State& state, const PythonVersionConstraint& required,
                               const std::string& archiveUrl, const std::string& archiveSha256)
 {
     const auto root = AppPaths::managedPythonDirectory(state);
@@ -234,7 +235,7 @@ std::filesystem::path install(const AppPaths::State& state, const std::string& m
         if (!Utils::downloadFile(std::string(releaseBase) + "latest/download/SHA256SUMS", manifest, {}, true)) {
             throw std::runtime_error("Unable to retrieve the standalone Python release checksums.");
         }
-        download = selectRelease(manifest, target, minimumVersion);
+        download = selectRelease(manifest, target, required);
     }
     if (!std::regex_match(download.sha256, std::regex("[0-9a-f]{64}"))) {
         throw std::runtime_error("A valid SHA-256 checksum is required for a managed Python archive.");
@@ -248,7 +249,7 @@ std::filesystem::path install(const AppPaths::State& state, const std::string& m
     fs::create_directory(extracted);
     spdlog::info("Extracting the managed Python runtime...");
     Archive::extract(archive, extracted);
-    const auto version = validateRuntime(extracted, minimumVersion);
+    const auto version = validateRuntime(extracted, required);
     AppPaths::markDirectory(extracted, state.appId);
 
     auto destination = root / ("python-" + version + "-" + download.sha256.substr(0, 12));
@@ -259,7 +260,7 @@ std::filesystem::path install(const AppPaths::State& state, const std::string& m
     }
     fs::rename(extracted, destination);
     try {
-        validateRuntime(destination, minimumVersion);
+        validateRuntime(destination, required);
     } catch (...) {
         AppPaths::removeTree(destination);
         throw;

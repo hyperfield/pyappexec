@@ -321,10 +321,10 @@ void AppBootstrapper::parseConfig()
     if (python_download_url.empty()) {
         python_download_url = "https://www.python.org/downloads/";
     }
-    python_min_ver = specConfig.get_value(section, "python_min_ver", true);
-    if (!Utils::isVersionAtLeast(python_min_ver, python_min_ver)) {
-        throw std::runtime_error("Invalid python_min_ver: " + python_min_ver);
-    }
+    const auto expression = trim(specConfig.get_value(section, "python_version"));
+    pythonVersion_ = expression.empty()
+        ? PythonVersionConstraint::minimum(specConfig.get_value(section, "python_min_ver", true))
+        : PythonVersionConstraint::parse(expression);
     python_install_url = trim(specConfig.get_value(section, "python_install_url"));
     python_install_sha256 = lowercase(trim(specConfig.get_value(section, "python_install_sha256")));
     if (python_install_url.empty() != python_install_sha256.empty() ||
@@ -410,11 +410,11 @@ bool AppBootstrapper::venvMeetsVersion() const
         const auto prefix = trim(Utils::runAndCaptureOutput(executable,
             {"-I", "-c", "import sys; print(sys.prefix)"}));
         if (prefix.empty() || AppPaths::normalize(AppPaths::fromUtf8(prefix)) != AppPaths::normalize(state_.venv) ||
-            !Utils::isVersionAtLeast(PythonManager::probeVersion(executable), python_min_ver)) {
+            !pythonVersion_.matches(PythonManager::probeVersion(executable))) {
             return false;
         }
         if (!requestedPython_.empty()) {
-            if (!Utils::isVersionAtLeast(PythonManager::probeVersion(requestedPython_), python_min_ver)) {
+            if (!pythonVersion_.matches(PythonManager::probeVersion(requestedPython_))) {
                 return false;
             }
             const auto selected = PythonManager::baseExecutable(requestedPython_);
@@ -444,19 +444,19 @@ bool AppBootstrapper::venvHasPip() const
 
 PythonSetupStatus AppBootstrapper::checkPythonSetup()
 {
-    if (venvMeetsVersion() || python.select(python_min_ver)) {
+    if (venvMeetsVersion() || python.select(pythonVersion_)) {
         return {PythonSetupStatus::Status::SUCCESS, {}};
     }
     const std::string installed = python.getPythonVersion();
     if (installed.empty()) {
         return {PythonSetupStatus::Status::NOT_FOUND, "No working Python interpreter found."};
     }
-    if (Utils::isVersionAtLeast(installed, python_min_ver)) {
+    if (pythonVersion_.matches(installed)) {
         return {PythonSetupStatus::Status::NOT_FOUND,
                 "Python " + installed + " cannot create a virtual environment with pip."};
     }
     return {PythonSetupStatus::Status::UPDATE_REQUIRED,
-            "Python " + installed + " is below the required version " + python_min_ver};
+            "Python " + installed + " does not satisfy " + pythonVersion_.description() + "."};
 }
 
 PythonSetupStatus::Status AppBootstrapper::getPythonSetupStatus()
@@ -479,8 +479,8 @@ bool AppBootstrapper::ensurePythonReady()
         return true;
     }
     if (!requestedPython_.empty()) {
-        spdlog::error("The selected interpreter {} cannot provide Python {} or newer.",
-                      AppPaths::toUtf8(requestedPython_), python_min_ver);
+        spdlog::error("The selected interpreter {} cannot provide Python matching {}.",
+                      AppPaths::toUtf8(requestedPython_), pythonVersion_.description());
     } else if (autoInstallPython_) {
         if (pythonMode_ != PythonInstallMode::Managed && python_install_url.empty() &&
             tryInstallPythonFromCommonPackageManagers()) {
@@ -490,7 +490,7 @@ bool AppBootstrapper::ensurePythonReady()
             }
         }
         try {
-            const auto executable = ManagedPython::install(state_, python_min_ver, python_install_url, python_install_sha256);
+            const auto executable = ManagedPython::install(state_, pythonVersion_, python_install_url, python_install_sha256);
             python.setCandidates({executable}, true);
             if (getPythonSetupStatus() == PythonSetupStatus::Status::SUCCESS) {
                 return true;
@@ -501,7 +501,7 @@ bool AppBootstrapper::ensurePythonReady()
     } else {
         spdlog::info("Automatic Python installation is disabled for this run.");
     }
-    spdlog::error("A working Python {} or newer is required.", python_min_ver);
+    spdlog::error("A working Python interpreter matching {} is required.", pythonVersion_.description());
     spdlog::info("Python download: {}", python_download_url);
     spdlog::info("Choose another interpreter with --python <path>, or retry after installing Python.");
     return false;
@@ -534,8 +534,9 @@ bool AppBootstrapper::tryInstallPythonFromCommonPackageManagers()
         try {
             const auto output = Utils::runAndCaptureOutput(query, manager.queryArgs, true);
             const std::string offered = Utils::extractVersion(output, manager.regex);
-            if (!Utils::isVersionAtLeast(offered, python_min_ver)) {
-                spdlog::warn("{} cannot provide the required Python version.", manager.installer);
+            if (!pythonVersion_.matches(offered)) {
+                spdlog::warn("{} offers Python '{}', which does not satisfy {}.",
+                             manager.installer, offered, pythonVersion_.description());
                 continue;
             }
         } catch (const std::exception& error) {
@@ -583,13 +584,13 @@ bool AppBootstrapper::setupVirtualEnv()
             return true;
         }
     }
-    if (!python.select(python_min_ver)) {
+    if (!python.select(pythonVersion_)) {
         spdlog::error("A compatible Python is needed to create or repair the virtual environment.");
         return false;
     }
     fs::path basePython = python.executable();
     const auto candidate = PythonManager::baseExecutable(basePython);
-    if (candidate != basePython && Utils::isVersionAtLeast(PythonManager::probeVersion(candidate), python_min_ver)) {
+    if (candidate != basePython && pythonVersion_.matches(PythonManager::probeVersion(candidate))) {
         basePython = candidate;
     }
 

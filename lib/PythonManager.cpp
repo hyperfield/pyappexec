@@ -63,14 +63,14 @@ void PythonManager::setCandidates(std::vector<fs::path> preferred, bool onlyPref
     invalidate();
 }
 
-bool PythonManager::select(const std::string& required)
+bool PythonManager::select(const PythonVersionConstraint& required)
 {
-    if (attempted_ && requiredVersion_ == required) {
+    if (attempted_ && requiredVersion_ == required.description()) {
         return selected_;
     }
     invalidate();
     attempted_ = true;
-    requiredVersion_ = required;
+    requiredVersion_ = required.description();
     std::vector<fs::path> candidates;
     std::set<fs::path> seen;
     const auto add = [&](const fs::path& candidate) {
@@ -175,9 +175,9 @@ bool PythonManager::select(const std::string& required)
     for (const auto& candidate : candidates) {
         try {
             auto interpreter = probe(candidate);
-            if (required.empty() || Utils::isVersionAtLeast(interpreter.version, required)) {
+            if (required.matches(interpreter.version)) {
                 try {
-                    if (!required.empty()) {
+                    if (!required.description().empty()) {
                         Utils::runAndCaptureOutput(interpreter.executable, {"-I", "-c", "import venv, ensurepip"});
                     }
                     cachedPythonVersion_ = std::move(interpreter.version);
@@ -257,5 +257,5 @@ bool PythonManager::isPythonVersionAtLeast(const std::string& installed,
 
 bool PythonManager::isPythonInstalledAndMeetsVersion(const std::string& required)
 {
-    return select(required);
+    return select(required.empty() ? PythonVersionConstraint{} : PythonVersionConstraint::minimum(required));
 }

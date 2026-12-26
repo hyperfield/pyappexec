@@ -12,7 +12,7 @@ def main() -> int:
     parser.read(ROOT / "pyappexec.ini", encoding="utf-8")
     for system in ("Linux", "Windows", "MacOS"):
         main_section = parser[f"{system}:main"]
-        assert main_section.get("python_min_ver"), system
+        assert main_section.get("python_version") or main_section.get("python_min_ver"), system
         assert main_section.get("app_id"), system
         assert main_section.get("exec_app_path"), system
         for key in ("gui", "log_console", "gui_cli_hide_after_success"):

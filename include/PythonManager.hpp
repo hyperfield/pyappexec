@@ -1,6 +1,7 @@
 #ifndef PYTHONMANAGER_HPP
 #define PYTHONMANAGER_HPP
 
+#include "PythonVersionConstraint.hpp"
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -16,9 +17,8 @@ struct PythonSelection {
 class PythonManager
 {
 public:
-    // Select the first compatible interpreter, retaining an observed older
-    // version for diagnostics if none meets the requested minimum.
-    bool select(const std::string& requiredVersion);
+    // Retain an observed version for diagnostics if no interpreter matches.
+    bool select(const PythonVersionConstraint& required);
     void setCandidates(std::vector<std::filesystem::path> preferred, bool onlyPreferred = false);
     void invalidate();
     bool isPythonInstalled();

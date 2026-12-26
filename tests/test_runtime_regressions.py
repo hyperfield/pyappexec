@@ -165,6 +165,46 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(venv.exists())
         self.assertTrue((development / "keep").exists())
 
+    def test_python_version_pins_and_ranges(self):
+        major, minor, patch = sys.version_info[:3]
+        series = f"{major}.{minor}"
+        exact = f"{series}.{patch}"
+        next_series = f"{major}.{minor + 1}"
+        for index, expression in enumerate((exact, "==" + exact, series, f"{major}.8 - {series}",
+                                           f">= {series}, < {next_series}", f">=3.8,<={exact}")):
+            with self.subTest(expression=expression):
+                folder, ini = self.case(f"version-match-{index}", options={"python_version": expression})
+                if index == 0:
+                    ini.write_text(ini.read_text().replace("python_min_ver = 3.8\n", ""))
+                result = self.launch(folder, ini, "--no-python-install")
+                assert_ok(result)
+                self.assertIn("APP_RAN", result.stdout)
+
+    def test_python_version_rejects_incompatible_venv_and_selected_interpreter(self):
+        major, minor, patch = sys.version_info[:3]
+        series = f"{major}.{minor}"
+        exact = f"{series}.{patch}"
+        for index, expression in enumerate((f"{series}.{patch + 1}", f"<{series}", f">{exact}",
+                                           f"3.8-{major}.{minor - 1}", f">={major}.{minor + 1}")):
+            with self.subTest(expression=expression):
+                folder, ini = self.case(f"version-mismatch-{index}", options={"python_version": expression})
+                result = self.launch(folder, ini, "--python", sys.executable, "--no-python-install")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(expression, result.stdout)
+                self.assertNotIn("APP_RAN", result.stdout)
+                self.assertTrue((self.shared_venv / "pyvenv.cfg").exists())
+
+    def test_invalid_python_constraints_fail_before_provisioning(self):
+        for index, expression in enumerate(("3.12-3.10", ">=3.12,<3.12", "3.10.1-3.10.0",
+                                           "3.10rc1", "=>3.10", "3.10.1.2", ">=3.10,", "3..10")):
+            with self.subTest(expression=expression):
+                folder, ini = self.case(f"bad-version-{index}", new_venv=True,
+                                        options={"python_version": expression})
+                result = self.launch(folder, ini, "--no-python-install")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("python_version", result.stdout)
+                self.assertFalse((folder / "state" / "venv").exists())
+
     def test_explicit_python_selection_is_used_and_can_be_retried(self):
         folder, ini = self.case("explicit-python", new_venv=True)
         invalid = folder / ("missing interpreter" + SUFFIX)
@@ -214,6 +254,7 @@ class RuntimeTests(unittest.TestCase):
         archive = Path(os.environ["PYAPPEXEC_TEST_MANAGED_PYTHON_ARCHIVE"]).resolve()
         folder, ini = self.case("managed-runtime", new_venv=True, options={
             "python_auto_install": "false",
+            "python_version": ">=3.8,<4.0",
             "python_install_url": archive.as_uri(),
             "python_install_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
             "requirements_file": "requirements.txt",
@@ -235,6 +276,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("APP_RAN", result.stdout)
         self.assertNotIn("Downloading", result.stdout)
         self.assertEqual(len(list(runtime.glob("python-*"))), 1)
+
+        # Tightening the constraint must reject both the cached runtime and
+        # the same interpreter freshly extracted from a verified archive.
+        ini.write_text(ini.read_text().replace(">=3.8,<4.0", "<3.8")
+                       .replace((folder / "unavailable.zip").as_uri(), archive.as_uri()))
+        failed = self.launch(folder, ini, "--managed-python")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("does not satisfy <3.8", failed.stdout)
+        self.assertNotIn("APP_RAN", failed.stdout)
+        self.assertEqual(len(list(runtime.glob("python-*"))), 1)
+        self.assertFalse(list(runtime.glob(".stage*")))
+        self.assertTrue((folder / "state" / "venv" / "pyvenv.cfg").exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux package-manager simulation")
     def test_missing_python_is_installed_and_cache_is_refreshed(self):
