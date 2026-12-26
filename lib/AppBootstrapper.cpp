@@ -1138,8 +1138,6 @@ int AppBootstrapper::launchPythonApp(const std::vector<std::string>& forwardedAr
             executable = pythonw;
         }
     }
-#else
-    detachAfterLaunch = false;
 #endif
     auto environment = processEnvironment(true);
     std::vector<std::string> args;
@@ -1171,8 +1169,11 @@ int AppBootstrapper::launchPythonApp(const std::vector<std::string>& forwardedAr
         environment.emplace_back("PYTHONUNBUFFERED", "1");
     }
     spdlog::info("Launching Python application ({})...", entryName_.empty() ? args[1] : entryName_);
+    // A handed-off application cannot retain the GUI worker's output pipes.
+    const auto appLog = captureOutput && detachAfterLaunch
+        ? state_.configRoot / ".pyappexec_app.log" : fs::path{};
     return Utils::runProcess(executable, args, state_.appDir, "run Python application",
-                             environment, captureOutput, detachAfterLaunch);
+                             environment, captureOutput, detachAfterLaunch, appLog);
 }
 
 int AppBootstrapper::run(const std::vector<std::string>& forwardedArgs, bool captureOutput,

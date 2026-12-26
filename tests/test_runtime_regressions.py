@@ -489,6 +489,99 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("APP_RAN", result.stdout)
 
+    def gui_fixture(self, folder):
+        launcher = folder / ("launcher" + SUFFIX)
+        shutil.copy2(self.gui, launcher)
+        env = dict(self.env)
+        if os.name == "nt":
+            for dll in self.gui.parent.glob("*.dll"):
+                shutil.copy2(dll, folder / dll.name)
+        else:
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            runtime = self.root / "qt-runtime"
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            env["XDG_RUNTIME_DIR"] = str(runtime)
+        return launcher, env
+
+    def test_gui_handoff_keeps_the_application_running_after_the_launcher_exits(self):
+        if self.gui is None or (os.name != "nt" and not sys.platform.startswith("linux")):
+            self.skipTest("Requires the Windows or Linux GUI build")
+        folder, ini = self.case("gui handoff", options={
+            "GUI": "true", "GUI_CLOSE_AFTER_LAUNCH": "true",
+            "GUI_CLI_HIDE_AFTER_SUCCESS": "false", "exec_app_args": '"configured arg"',
+        }, script="import os, sys, time\n"
+                  "from pathlib import Path\n"
+                  "print('APP_STDOUT')\nprint('APP_STDERR', file=sys.stderr)\n"
+                  "Path('started').write_text(repr(sys.argv[1:]))\n"
+                  "deadline = time.monotonic() + 45\n"
+                  "while not Path('release').exists() and time.monotonic() < deadline:\n"
+                  "    time.sleep(0.05)\n"
+                  "print('AFTER_HANDOFF')\nPath('finished').write_text('ok')\n")
+        launcher, env = self.gui_fixture(folder)
+        args = ["--version", "", "argument with spaces"]
+        process = subprocess.Popen([str(launcher), "--config", str(ini), "--", *args],
+                                   cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   start_new_session=os.name != "nt")
+        try:
+            output, _ = process.communicate(timeout=35)
+            self.assertEqual(process.returncode, 0, output)
+            self.assertEqual((folder / "started").read_text(), repr(["configured arg", *args]))
+            self.assertFalse((folder / "finished").exists())
+            self.assertFalse((folder / "state" / ".pyappexec_gui_pref").exists())
+        finally:
+            (folder / "release").touch()
+            if process.poll() is None:
+                if os.name == "nt":
+                    process.terminate()
+                else:
+                    os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        app_log = folder / "state" / ".pyappexec_app.log"
+        output = ""
+        while time.monotonic() < deadline:
+            output = app_log.read_text()
+            if (folder / "finished").exists() and "AFTER_HANDOFF" in output:
+                break
+            time.sleep(0.1)
+        self.assertTrue((folder / "finished").exists())
+        for marker in ("APP_STDOUT", "APP_STDERR", "AFTER_HANDOFF"):
+            self.assertIn(marker, output)
+
+    def test_gui_handoff_keeps_recovery_available_on_startup_failure(self):
+        if self.gui is None or (os.name != "nt" and not sys.platform.startswith("linux")):
+            self.skipTest("Requires the Windows or Linux GUI build")
+        folder, ini = self.case("gui failure", options={
+            "GUI": "true", "GUI_CLOSE_AFTER_LAUNCH": "true",
+            "GUI_CLI_HIDE_AFTER_SUCCESS": "true",
+        }, script="import sys\nprint('EARLY_FAILURE', file=sys.stderr)\nsys.exit(23)\n")
+        launcher, env = self.gui_fixture(folder)
+        process = subprocess.Popen([str(launcher), "--config", str(ini)], cwd=folder, env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                                   start_new_session=os.name != "nt")
+        try:
+            log = folder / ".pyappexec_gui.log"
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and process.poll() is None:
+                if log.exists() and "startup failed" in log.read_text(errors="replace"):
+                    break
+                time.sleep(0.1)
+            self.assertIsNone(process.poll())
+            self.assertIn("startup failed", log.read_text(errors="replace"))
+            self.assertIn("EARLY_FAILURE", (folder / "state" / ".pyappexec_app.log").read_text())
+            self.assertFalse((folder / "state" / ".pyappexec_gui_pref").exists())
+            if os.name == "nt":
+                self.wait_for_native_recovery(process)
+                self.close_native_window(process)
+                self.assertEqual(process.wait(timeout=10), 23)
+        finally:
+            if process.poll() is None:
+                if os.name == "nt":
+                    process.terminate()
+                else:
+                    os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=10)
+
     def test_gui_uses_requested_configuration_and_captures_log(self):
         if self.gui is None:
             self.skipTest("Headless build")
@@ -504,17 +597,7 @@ class RuntimeTests(unittest.TestCase):
                   "Path('requested-ran').write_text(repr(sys.argv[1:]), encoding='utf-8')\n"
                   "print('REQUESTED_APP_RAN')\n"
                   "print('STDERR_MARK', file=sys.stderr)\n", config_name="custom.ini")
-        launcher = default / ("launcher" + SUFFIX)
-        shutil.copy2(self.gui, launcher)
-        env = dict(self.env)
-        if os.name == "nt":
-            for dll in self.gui.parent.glob("*.dll"):
-                shutil.copy2(dll, default / dll.name)
-        else:
-            env["QT_QPA_PLATFORM"] = "offscreen"
-            runtime = self.root / "qt-runtime"
-            runtime.mkdir(mode=0o700, exist_ok=True)
-            env["XDG_RUNTIME_DIR"] = str(runtime)
+        launcher, env = self.gui_fixture(default)
         forwarded = ["--version", "", "argument with spaces", 'quote"slash\\', "føø"]
         with (requested / "launcher-output.txt").open("w") as output:
             process = subprocess.Popen([str(launcher), "--config", str(ini), "--python", sys.executable, "--", *forwarded],

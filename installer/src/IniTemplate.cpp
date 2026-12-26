@@ -53,6 +53,7 @@ std::string IniTemplate::generate(const SettingsModel& settings, const Inspectio
             << "requirements_file = " << inspection.suggestedRequirementsPath << '\n'
             << "virtual_env_dir = \n"
             << "GUI = " << (settings.copyCliOnly ? "false" : "true") << '\n'
+            << "GUI_CLOSE_AFTER_LAUNCH = " << (settings.closeAfterLaunch ? "true" : "false") << '\n'
             << "GUI_CLI_HIDE_AFTER_SUCCESS = " << (settings.hideGuiAfterSuccess ? "true" : "false") << '\n'
             << "log_console = true\n"
             << "log_level = info\n\n"

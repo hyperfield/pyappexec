@@ -51,7 +51,8 @@ CliOptions CliParser::parse() const
         } else if (arg == "--reset-venv") {
             options.resetVirtualEnv = true;
             options.forceCli = true;
-        } else if (arg == "--gui-worker") {
+        } else if (arg == "--gui-worker" || arg == "--gui-worker-handoff") {
+            options.closeAfterLaunch = arg == "--gui-worker-handoff";
             options.guiWorker = true;
             options.forceCli = true;
         } else if (arg == "--managed-python") {
@@ -92,7 +93,8 @@ CliOptions CliParser::parse() const
 
 std::vector<std::string> guiWorkerArguments(const CliOptions& options, const std::filesystem::path& configPath)
 {
-    std::vector<std::string> args{"--gui-worker", "--no-gui", "--config", AppPaths::toUtf8(configPath)};
+    std::vector<std::string> args{options.closeAfterLaunch ? "--gui-worker-handoff" : "--gui-worker",
+                                  "--no-gui", "--config", AppPaths::toUtf8(configPath)};
     if (options.python.executable) {
         args.push_back("--python");
         args.push_back(*options.python.executable);

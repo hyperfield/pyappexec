@@ -46,6 +46,7 @@ private:
     QLineEdit* requirementsEdit_{nullptr};
     QLineEdit* appIdEdit_{nullptr};
     QLineEdit* iconPathEdit_{nullptr};
+    QCheckBox* handoffCheck_{nullptr};
     QCheckBox* hideGuiCheck_{nullptr};
     QCheckBox* copyCliOnlyCheck_{nullptr};
     QCheckBox* bundleProjectCheck_{nullptr};

@@ -48,11 +48,15 @@ int LauncherCli::run(const CliOptions& options, const SpecConfig& config, const 
         hide = config.get_value(section, "GUI_HIDE_AFTER_SUCCESS");
     }
     const bool autoSuppress = AppBootstrapper::parseBool(hide, false);
-    const bool detach = options.forceCli && !options.guiWorker && autoSuppress;
+    // The console launcher has a separate, Windows-only hide-console policy.
+    bool detach = options.closeAfterLaunch;
+#ifdef _WIN32
+    detach = detach || (options.forceCli && !options.guiWorker && autoSuppress);
+#endif
 
     try {
         AppBootstrapper bootstrapper(config, options.python);
-        const int result = bootstrapper.run(options.forwardedArgs, options.guiWorker, detach);
+        const int result = bootstrapper.run(options.forwardedArgs, options.guiWorker || options.closeAfterLaunch, detach);
         if (result != 0) {
             ConfigLoader::writeGuiPreference(preference, false);
         } else if (!options.guiWorker && autoSuppress && !options.resetGuiPreference) {

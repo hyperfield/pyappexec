@@ -8,7 +8,7 @@
 class Launcher
 {
 public:
-    int run(const CliOptions& options, const SpecConfig& config,
+    int run(CliOptions options, const SpecConfig& config,
             const ConfigLoader& loader, int argc, char** argv) const;
 };
 

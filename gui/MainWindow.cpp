@@ -28,6 +28,7 @@
 #include <QPlainTextEdit>
 // cppcheck-suppress missingIncludeSystem
 #include <QProcess>
+#include <QTimer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
@@ -137,7 +138,7 @@ MainWindow::MainWindow(const CliOptions& options,
 
     auto* buttons = new QHBoxLayout();
     buttons->addStretch();
-    suppressCheckBox_ = new QCheckBox(tr("Hide GUI after successful runs"), central);
+    suppressCheckBox_ = new QCheckBox(tr("Hide setup on future runs"), central);
     suppressCheckBox_->setEnabled(false);
     suppressCheckBox_->setToolTip(tr("If checked, the GUI stays hidden on future successful runs (it reappears automatically if a run fails)."));
     buttons->addWidget(suppressCheckBox_);
@@ -250,6 +251,10 @@ void MainWindow::handleProcessFinished(int exitCode, QProcess::ExitStatus status
         suppressCheckBox_->setEnabled(true);
         if (autoSuppressAfterSuccess_) {
             suppressCheckBox_->setChecked(true);
+        }
+        if (options_.closeAfterLaunch) {
+            // Use the normal close path so the future-run preference is saved.
+            QTimer::singleShot(0, this, &QWidget::close);
         }
     } else {
         statusLabel_->setText(tr("Status: failed (exit code %1)").arg(exitCode));

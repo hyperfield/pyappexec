@@ -256,7 +256,7 @@ private:
         installPython_ = addControl(L"BUTTON", L"Install Python", BS_PUSHBUTTON | WS_TABSTOP, installPythonId);
         choosePython_ = addControl(L"BUTTON", L"Choose Python...", BS_PUSHBUTTON | WS_TABSTOP, choosePythonId);
         downloadPython_ = addControl(L"BUTTON", L"Python downloads", BS_PUSHBUTTON | WS_TABSTOP, downloadPythonId);
-        hide_ = addControl(L"BUTTON", L"Hide GUI after successful runs", BS_AUTOCHECKBOX | WS_TABSTOP);
+        hide_ = addControl(L"BUTTON", L"Hide setup on future runs", BS_AUTOCHECKBOX | WS_TABSTOP);
         close_ = addControl(L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
         EnableWindow(hide_, FALSE);
         EnableWindow(close_, FALSE);
@@ -391,6 +391,10 @@ private:
             SetWindowTextW(status_, L"Completed successfully");
             EnableWindow(hide_, TRUE);
             win32ui::setChecked(hide_, autoSuppress_);
+            if (options_.closeAfterLaunch) {
+                // The worker has exited and released the job's kill-on-close policy.
+                PostMessageW(handle(), WM_CLOSE, 0, 0);
+            }
         } else {
             SendMessageW(progress_, PBM_SETSTATE, PBST_ERROR, 0);
             const auto status = L"Setup failed (exit code " + std::to_wstring(code) + L")";

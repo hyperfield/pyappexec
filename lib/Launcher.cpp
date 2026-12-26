@@ -4,7 +4,7 @@
 #include "LauncherCli.hpp"
 #include "gui/GuiRunner.hpp"
 
-int Launcher::run(const CliOptions& options, const SpecConfig& config,
+int Launcher::run(CliOptions options, const SpecConfig& config,
                   const ConfigLoader& loader, int argc, char** argv) const
 {
     LauncherCli::prepareEnvironment();
@@ -15,6 +15,11 @@ int Launcher::run(const CliOptions& options, const SpecConfig& config,
     const std::string section = AppPaths::osPrefix() + ":main";
     bool showGui = !options.forceCli && !options.resetVirtualEnv &&
                    AppBootstrapper::parseBool(config.get_value(section, "GUI"), false);
+    if (showGui) {
+        // Also pass the handoff policy to launches hidden by a saved preference.
+        options.closeAfterLaunch = AppBootstrapper::parseBool(
+            config.get_value(section, "GUI_CLOSE_AFTER_LAUNCH"), false);
+    }
     if (showGui && ConfigLoader::loadGuiPreference(preference)) {
         try {
             AppBootstrapper bootstrapper(config, options.python);

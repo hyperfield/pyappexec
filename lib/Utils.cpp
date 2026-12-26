@@ -19,6 +19,7 @@ namespace bp = boost::process;
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -30,6 +31,7 @@ namespace bp = boost::process;
 
 #ifdef _WIN32
 #include <windows.h>
+#include <share.h>
 #include "WindowsCommandLine.hpp"
 #include "WindowsProcess.hpp"
 #include "WindowsResources.h"
@@ -161,7 +163,18 @@ ProcessEnvironment inheritedEnvironment()
 }
 
 struct ProcessOptions : bp::detail::api::handler_base_ext {
-    ProcessOptions(const ProcessString&, const std::vector<ProcessString>&, bool = true, bool = false) {}
+    bool detached;
+    ProcessOptions(const ProcessString&, const std::vector<ProcessString>&, bool = true, bool detach = false)
+        : detached(detach) {}
+
+    template <typename Executor>
+    void on_exec_setup(Executor&) const
+    {
+        // Leave the Qt worker's cancellation group when handing off to the app.
+        if (detached && ::setsid() < 0) {
+            ::_exit(1);
+        }
+    }
 };
 #endif
 
@@ -490,7 +503,8 @@ int Utils::runProcess(const fs::path& executable,
                       const std::string& action,
                       const Environment& environment,
                       bool captureOutput,
-                      bool detach)
+                      bool detach,
+                      const fs::path& applicationLog)
 {
     try {
         if (executable.empty()) {
@@ -500,6 +514,39 @@ int Utils::runProcess(const fs::path& executable,
         const auto nativeArgs = processArguments(args);
         const auto directory = workingDirectory(workingDir).native();
         auto env = processEnvironment(environment);
+        if (!applicationLog.empty()) {
+            // Keep both streams writable after the GUI and worker exit.
+            fs::create_directories(applicationLog.parent_path());
+#ifdef _WIN32
+            FILE* file = _wfsopen(applicationLog.c_str(), L"ab", _SH_DENYNO);
+#else
+            FILE* file = std::fopen(applicationLog.c_str(), "a");
+#endif
+            std::unique_ptr<FILE, decltype(&std::fclose)> output(file, &std::fclose);
+            if (!output) {
+                throw std::runtime_error("Cannot open application log: " + AppPaths::toUtf8(applicationLog));
+            }
+            spdlog::info("Application output: {}", AppPaths::toUtf8(applicationLog));
+            bp::child process(bp::exe = program, bp::args = nativeArgs, bp::start_dir = directory,
+                              bp::env = env, bp::std_in < bp::null, (bp::std_out & bp::std_err) > output.get(),
+                              ProcessOptions(program, nativeArgs, true, true));
+            // Catch immediate errors such as a missing import. A long-running
+            // application takes over once its startup interval has elapsed.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (!process.running()) {
+                    const int code = exitCode(process);
+                    if (code != 0) {
+                        spdlog::error("Application startup failed (exit code {}). See {}.", code,
+                                      AppPaths::toUtf8(applicationLog));
+                    }
+                    return code;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            process.detach();
+            return 0;
+        }
         if (detach) {
             bp::child process(bp::exe = program, bp::args = nativeArgs, bp::start_dir = directory,
                               bp::env = env, bp::std_in < bp::null, bp::std_out > bp::null,

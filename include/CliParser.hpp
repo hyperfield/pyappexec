@@ -15,6 +15,7 @@ struct CliOptions
     bool showVersion{false};
     bool showHelp{false};
     bool guiWorker{false};
+    bool closeAfterLaunch{false};
     PythonSelection python;
     std::optional<std::string> configOverride;
     std::vector<std::string> forwardedArgs;

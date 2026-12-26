@@ -40,6 +40,7 @@ class InstallerTests(unittest.TestCase):
         assert_ok(self.install(folder, cli_only=True))
         ini = folder / "pyappexec.ini"
         self.assertIn("GUI = false\n", ini.read_text())
+        self.assertEqual(ini.read_text().count("GUI_CLOSE_AFTER_LAUNCH = false"), 3)
         self.assertEqual(ini.read_text().count("python_version = "), 3)
         if OS_PREFIX == "MacOS":
             launcher = folder / "launcher.app" / "Contents" / "MacOS" / "launcher"

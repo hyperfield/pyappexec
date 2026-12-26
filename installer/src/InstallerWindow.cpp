@@ -101,6 +101,8 @@ InstallerWindow::InstallerWindow(QWidget* parent) : QMainWindow(parent)
     connect(iconRow.browseButton, &QPushButton::clicked, this, &InstallerWindow::browseForIcon);
 #endif
 
+    handoffCheck_ = new QCheckBox(tr("Close setup when the application starts"), central);
+    layout->addWidget(handoffCheck_);
     hideGuiCheck_ = new QCheckBox(tr("Hide GUI/CLI after successful runs"), central);
     layout->addWidget(hideGuiCheck_);
 
@@ -178,6 +180,7 @@ void InstallerWindow::refreshInspection()
     entryPointEdit_->setText(QString::fromStdString(lastInspection_.suggestedExecPath));
     requirementsEdit_->setText(QString::fromStdString(lastInspection_.suggestedRequirementsPath));
     appIdEdit_->setText(QString::fromStdString(generateAppId()));
+    handoffCheck_->setChecked(false);
     hideGuiCheck_->setChecked(false);
     if (!lastInspection_.suggestedAppName.empty()) {
         appNameEdit_->setText(QString::fromStdString(lastInspection_.suggestedAppName));
@@ -214,6 +217,15 @@ void InstallerWindow::refreshInspection()
             const QString iniAppId = value("app_id");
             if (!iniAppId.isEmpty()) {
                 appIdEdit_->setText(iniAppId);
+            }
+            QString handoff = value("GUI_CLOSE_AFTER_LAUNCH");
+            if (!handoff.isEmpty()) {
+                const QString lowered = handoff.trimmed().toLower();
+                const bool close = (lowered == QStringLiteral("1") ||
+                                   lowered == QStringLiteral("true") ||
+                                   lowered == QStringLiteral("yes") ||
+                                   lowered == QStringLiteral("on"));
+                handoffCheck_->setChecked(close);
             }
             QString guiHide = value("GUI_CLI_HIDE_AFTER_SUCCESS");
             if (guiHide.isEmpty()) {
@@ -266,6 +278,7 @@ SettingsModel InstallerWindow::gatherSettings() const
     if (iconPathEdit_) {
         settings.iconPath = iconPathEdit_->text().trimmed().toStdString();
     }
+    settings.closeAfterLaunch = handoffCheck_->isChecked();
     settings.hideGuiAfterSuccess = hideGuiCheck_->isChecked();
     if (copyCliOnlyCheck_) {
         settings.copyCliOnly = copyCliOnlyCheck_->isChecked();

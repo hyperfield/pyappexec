@@ -34,7 +34,8 @@ public:
                           const std::string& action,
                           const Environment& environment = {},
                           bool captureOutput = true,
-                          bool detach = false);
+                          bool detach = false,
+                          const std::filesystem::path& applicationLog = {});
     static int runShellCommand(const std::string& command,
                                const std::filesystem::path& workingDir,
                                const Environment& environment = {},

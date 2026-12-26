@@ -15,7 +15,7 @@ def main() -> int:
         assert main_section.get("python_version") or main_section.get("python_min_ver"), system
         assert main_section.get("app_id"), system
         assert sum(bool(main_section.get(key)) for key in ("exec_app_path", "exec_module", "exec_entry_point")) == 1, system
-        for key in ("gui", "log_console", "gui_cli_hide_after_success"):
+        for key in ("gui", "log_console", "gui_cli_hide_after_success", "gui_close_after_launch"):
             if main_section.get(key):
                 main_section.getboolean(key)
         requirements = parser[f"{system}:requirements"]

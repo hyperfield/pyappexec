@@ -18,6 +18,7 @@ struct SettingsModel
     std::string executableName;
     std::string iconPath;
     std::string appId;
+    bool closeAfterLaunch{false};
     bool hideGuiAfterSuccess{false};
     bool copyCliOnly{false};
     bool bundleProject{false};

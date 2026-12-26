@@ -110,6 +110,7 @@ private:
                      reinterpret_cast<LPARAM>(L"requirements.txt or pyproject.toml"));
         setText(fields_[AppId].edit, generateAppId());
 
+        handoff_ = addControl(L"BUTTON", L"Close setup when the application starts", BS_AUTOCHECKBOX | WS_TABSTOP);
         hide_ = addControl(L"BUTTON", L"Hide GUI/CLI after successful runs", BS_AUTOCHECKBOX | WS_TABSTOP);
         cliOnly_ = addControl(L"BUTTON", L"Copy only the CLI launcher (reduces size)", BS_AUTOCHECKBOX | WS_TABSTOP);
         activity_ = addControl(L"STATIC", L"Activity", SS_LEFT);
@@ -144,10 +145,11 @@ private:
                 place(browse_, width - margin - 100, y, 100, 28);
             }
         }
-        place(hide_, margin, 330, content, 26);
-        place(cliOnly_, margin, 360, content, 26);
-        place(activity_, margin, 402, content, 22);
-        place(log_, margin, 428, content, height - 428 - 76);
+        place(handoff_, margin, 330, content, 26);
+        place(hide_, margin, 358, content, 26);
+        place(cliOnly_, margin, 386, content, 26);
+        place(activity_, margin, 420, content, 22);
+        place(log_, margin, 446, content, height - 446 - 76);
         place(progress_, margin, height - 41, width - 2 * margin - 488, 10);
         place(repair_, width - margin - 476, height - 52, 162, 32);
         place(uninstall_, width - margin - 302, height - 52, 126, 32);
@@ -196,6 +198,7 @@ private:
         setText(fields_[Entry].edit, inspection.suggestedExecPath);
         setText(fields_[Requirements].edit, inspection.suggestedRequirementsPath);
         setText(fields_[AppId].edit, generateAppId());
+        win32ui::setChecked(handoff_, false);
         win32ui::setChecked(hide_, false);
 
         for (const auto& note : inspection.notes) {
@@ -219,6 +222,8 @@ private:
                 if (!id.empty()) {
                     setText(fields_[AppId].edit, id);
                 }
+                const auto close = lowerAscii(trimText(config.get_value(section, "GUI_CLOSE_AFTER_LAUNCH")));
+                win32ui::setChecked(handoff_, close == "1" || close == "true" || close == "on" || close == "yes");
                 auto hide = trimText(config.get_value(section, "GUI_CLI_HIDE_AFTER_SUCCESS"));
                 if (hide.empty()) {
                     hide = trimText(config.get_value(section, "GUI_HIDE_AFTER_SUCCESS"));
@@ -256,6 +261,7 @@ private:
         settings.appName = fieldText(fields_[AppName].edit);
         settings.executableName = fieldText(fields_[Executable].edit);
         settings.appId = fieldText(fields_[AppId].edit);
+        settings.closeAfterLaunch = win32ui::checked(handoff_);
         settings.hideGuiAfterSuccess = win32ui::checked(hide_);
         settings.copyCliOnly = win32ui::checked(cliOnly_);
         return settings;
@@ -353,6 +359,7 @@ private:
         }
         EnableWindow(browse_, !busy);
         EnableWindow(cliOnly_, !busy);
+        EnableWindow(handoff_, !busy);
         EnableWindow(hide_, !busy);
         ShowWindow(progress_, busy ? SW_SHOW : SW_HIDE);
         SendMessageW(progress_, PBM_SETMARQUEE, busy, 30);
@@ -502,6 +509,7 @@ private:
     HWND heading_{nullptr};
     HWND subtitle_{nullptr};
     HWND browse_{nullptr};
+    HWND handoff_{nullptr};
     HWND hide_{nullptr};
     HWND cliOnly_{nullptr};
     HWND activity_{nullptr};
