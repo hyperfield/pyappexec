@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -231,6 +232,8 @@ bool legacyReset(const fs::path& path)
 
 struct Manifest {
     std::string launcher;
+    std::optional<bool> cliOnly;
+    bool selfContained{false};
     std::map<std::string, std::string> files;
 };
 
@@ -292,6 +295,10 @@ Manifest loadManifest(const fs::path& root)
     if (!manifest.launcher.empty() && !AppPaths::safeFilename(manifest.launcher)) {
         fail("Invalid installed launcher name.");
     }
+    if (document.contains("cli_only")) {
+        manifest.cliOnly = document.at("cli_only").get<bool>();
+    }
+    manifest.selfContained = document.value("self_contained", false);
     for (const auto& [relative, value] : document["files"].items()) {
         const auto target = checkedTarget(root, relative);
         if (!value.is_string() || value.get_ref<const std::string&>().size() != 64 || relative == kManifest) {
@@ -318,7 +325,8 @@ Manifest loadManifest(const fs::path& root)
 
 std::string serializeManifest(const Manifest& manifest)
 {
-    return Json{{"version", 1}, {"launcher", manifest.launcher}, {"files", manifest.files}}.dump(4) + '\n';
+    return Json{{"version", 1}, {"launcher", manifest.launcher}, {"files", manifest.files},
+                {"cli_only", manifest.cliOnly.value()}, {"self_contained", manifest.selfContained}}.dump(4) + '\n';
 }
 
 struct Change {
@@ -977,10 +985,22 @@ bool BinaryPackager::install(const SettingsModel& settings, const std::string& i
                              std::string* createdIniPath, std::string* errorMessage,
                              bool createBundle, bool writeIni) const
 {
+    SettingsModel target = settings;
+    target.bundleProject = createBundle && settings.bundleProject;
+    return deploy(std::move(target), iniContents, createdIniPath, errorMessage,
+                  writeIni ? Deployment::Install : Deployment::Bundle);
+}
+
+bool BinaryPackager::update(const SettingsModel& settings, std::string* errorMessage) const
+{
+    return deploy(settings, {}, nullptr, errorMessage, Deployment::Update);
+}
+
+bool BinaryPackager::deploy(SettingsModel settings, const std::string& iniContents,
+                            std::string* createdIniPath, std::string* errorMessage, Deployment mode) const
+{
+    const bool update = mode == Deployment::Update;
     try {
-        if (!settings.hasSafeExecutableName()) {
-            fail("Choose a launcher filename without path separators or reserved names.");
-        }
         const auto project = AppPaths::fromUtf8(settings.projectPath);
         if (!fs::is_directory(project)) {
             fail("Select an existing Python project directory.");
@@ -989,26 +1009,56 @@ bool BinaryPackager::install(const SettingsModel& settings, const std::string& i
         AppPaths::Lock lock(root / ".pyappexec-install.lock");
         recoverTransactions(root);
 
+        const Manifest previous = loadManifest(root);
+        if (update) {
+            const auto ini = checkedTarget(root, kIni);
+            if (!fs::is_regular_file(ini)) {
+                fail("Update / Repair requires an existing pyappexec.ini. Use Install to create one.");
+            }
+            if (!previous.launcher.empty()) {
+                settings.executableName = previous.launcher;
+                if (settings.launcherArtifactName() != previous.launcher ||
+                    !previous.files.contains(previous.launcher)) {
+                    fail("The installation manifest does not identify a managed launcher for this platform.");
+                }
+            }
+            if (previous.cliOnly.has_value()) {
+                settings.copyCliOnly = *previous.cliOnly;
+            } else {
+                // Older manifests lack launcher mode. Use the original GUI preference as a fallback.
+                const SpecConfig config(ini);
+                const auto gui = lowerAscii(trimText(config.get_value(AppPaths::osPrefix() + ":main", "GUI")));
+                if (!gui.empty()) {
+                    settings.copyCliOnly = gui == "false" || gui == "0" || gui == "off" || gui == "no";
+                }
+            }
+        }
+        if (!settings.hasSafeExecutableName()) {
+            fail("Choose a launcher filename without path separators or reserved names.");
+        }
         const auto source = launcherSourcePath(executableDirectory_, settings.copyCliOnly);
         if (source.empty()) {
             fail("Could not locate the requested PyAppExec launcher near the installer.");
         }
-        const Manifest previous = loadManifest(root);
         StageDirectory stage(root, ".pyappexec-stage-");
         std::vector<std::string> artifacts;
         const auto launcher = settings.launcherArtifactName();
 
-        if (writeIni) {
+        const bool additionalBundle = mode == Deployment::Bundle;
+        if (mode == Deployment::Install) {
             writeFile(stage.path() / kIni, iniContents);
             artifacts.push_back(kIni);
         }
 
 #ifdef __APPLE__
+        const bool selfContained = update
+            ? previous.selfContained || fs::is_regular_file(checkedTarget(root, launcher) / "Contents/MacOS" / kIni)
+            : settings.bundleProject;
+        const auto contents = update && selfContained ? readFile(checkedTarget(root, kIni)) : iniContents;
         stageMacBundle(settings, textOf(source), textOf(stage.path() / AppPaths::fromUtf8(launcher)),
-                       QString::fromStdString(iniContents), QDir(textOf(root)), previous,
-                       createBundle && settings.bundleProject);
+                       QString::fromStdString(contents), QDir(textOf(root)), previous,
+                       selfContained);
 #else
-        (void)createBundle;
         const auto destination = stage.path() / AppPaths::fromUtf8(launcher);
         copyFile(source, destination);
 #ifndef _WIN32
@@ -1033,7 +1083,15 @@ bool BinaryPackager::install(const SettingsModel& settings, const std::string& i
         }
 #endif
 
-        Manifest next = writeIni ? Manifest{} : previous;
+        Manifest next = additionalBundle ? previous : Manifest{};
+        if (update && previous.files.contains(kIni)) {
+            // Keep the original installation digest. User edits never become installer output.
+            next.files.emplace(kIni, previous.files.at(kIni));
+        }
+        next.cliOnly = settings.copyCliOnly;
+#ifdef __APPLE__
+        next.selfContained = selfContained;
+#endif
         next.launcher = launcher;
         std::vector<Change> changes;
         for (const auto& relative : artifacts) {
@@ -1060,8 +1118,11 @@ bool BinaryPackager::install(const SettingsModel& settings, const std::string& i
             next.files[relative] = digest;
             changes.push_back({relative, true});
         }
-        if (writeIni) {
+        if (!additionalBundle) {
             for (const auto& [relative, digest] : previous.files) {
+                if (update && sameArtifactName(relative, kIni)) {
+                    continue;
+                }
                 if (std::any_of(artifacts.begin(), artifacts.end(), [&](const auto& artifact) {
                     return sameArtifactName(artifact, relative);
                 })) {

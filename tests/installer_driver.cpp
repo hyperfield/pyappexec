@@ -31,7 +31,9 @@ int run(const std::vector<std::string>& args, const std::filesystem::path& execu
     installer::BinaryPackager packager(executableDirectory);
     std::string error;
     bool ok = false;
-    if (args[1] == "uninstall") {
+    if (args[1] == "update") {
+        ok = packager.update(settings, &error);
+    } else if (args[1] == "uninstall") {
         ok = packager.uninstall(settings, &error);
     } else {
         const auto inspection = installer::ProjectInspector().inspect(settings.projectPath);

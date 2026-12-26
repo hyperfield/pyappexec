@@ -50,6 +50,132 @@ class InstallerTests(unittest.TestCase):
         assert_ok(result)
         self.assertIn("APP_RAN", result.stdout)
 
+    def update(self, folder, driver=None):
+        return run([driver or self.driver, "update", folder, "ignored-edit"], cwd=folder, env=self.env)
+
+    def test_update_restores_missing_cli_and_preserves_custom_config_and_state(self):
+        folder = self.root / "repair project"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('ORIGINAL')\n")
+        assert_ok(self.install(folder, name="custom-name", cli_only=True))
+        ini = folder / "pyappexec.ini"
+        manifest = folder / ".pyappexec-install.json"
+        initial = json.loads(manifest.read_text())
+        custom = b"; preserve my comments\r\n" + ini.read_bytes().replace(b"GUI = false", b"GUI = true")
+        custom += b"\r\n[Extra:settings]\r\ncustom = keep=all\r\n"
+        ini.write_bytes(custom)
+        stamp = ini.stat().st_mtime_ns
+        (folder / "main.py").unlink()  # Updating binaries must not need a rediscovered script.
+        state = folder / "state"
+        state.mkdir()
+        (state / "user-file").write_bytes(b"keep")
+        launcher = folder / initial["launcher"]
+        if launcher.is_dir():
+            shutil.rmtree(launcher)
+        else:
+            launcher.unlink()
+        missing = None
+        if os.name == "nt":
+            missing = next((folder / name for name in initial["files"] if name.endswith(".dll")), None)
+        else:
+            missing = next(folder / name for name in initial["files"] if name.startswith("reset_"))
+        if missing:
+            missing.unlink()
+
+        for attempt in range(2):
+            assert_ok(self.update(folder))
+            self.assertEqual(ini.read_bytes(), custom)
+            self.assertEqual(ini.stat().st_mtime_ns, stamp)
+            self.assertEqual((state / "user-file").read_bytes(), b"keep")
+            self.assertEqual(json.loads(manifest.read_text()), initial)
+            self.assertFalse((folder / ("ignored-edit" + SUFFIX)).exists())
+            self.assertTrue(launcher.exists())
+            if OS_PREFIX != "MacOS":
+                self.assertEqual(launcher.read_bytes(), self.cli.read_bytes())
+            if missing:
+                self.assertTrue(missing.is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing locks")
+    def test_update_rolls_back_if_manifest_is_locked(self):
+        import ctypes
+        from ctypes import wintypes
+
+        folder = self.root / "locked-repair"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('fixture')\n")
+        assert_ok(self.install(folder, cli_only=True))
+        ini = folder / "pyappexec.ini"
+        manifest = folder / ".pyappexec-install.json"
+        before = manifest.read_bytes()
+        custom = ini.read_bytes() + b"\r\n; customized before the failed repair\r\n"
+        ini.write_bytes(custom)
+        launcher = folder / json.loads(before)["launcher"]
+        launcher.unlink()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # Permit reads but block the final manifest rename after the launcher has been staged.
+        handle = kernel.CreateFileW(str(manifest), 0x80000000, 1, None, 3, 0, None)
+        self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+        try:
+            failed = self.update(folder)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        finally:
+            kernel.CloseHandle(handle)
+        self.assertFalse(launcher.exists())
+        self.assertEqual(ini.read_bytes(), custom)
+        self.assertEqual(manifest.read_bytes(), before)
+        assert_ok(self.update(folder))
+        self.assertTrue(launcher.is_file())
+        self.assertEqual(ini.read_bytes(), custom)
+
+    def test_update_rejects_missing_ini_and_unrelated_launcher(self):
+        folder = self.root / "repair protections"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('ORIGINAL')\n")
+        assert_ok(self.install(folder, cli_only=True))
+        ini = folder / "pyappexec.ini"
+        manifest = folder / ".pyappexec-install.json"
+        original = manifest.read_bytes()
+        ini.unlink()
+        missing = self.update(folder)
+        self.assertNotEqual(missing.returncode, 0, missing.stdout)
+        self.assertFalse(ini.exists())
+        self.assertEqual(manifest.read_bytes(), original)
+        ini.write_bytes(b"; custom configuration\r\n[Extra]\r\nx = 5\r\n")
+        before = ini.read_bytes()
+        launcher = folder / json.loads(original)["launcher"]
+        if launcher.is_dir():
+            shutil.rmtree(launcher)
+        launcher.write_bytes(b"unrelated application file")
+        failed = self.update(folder)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertEqual(launcher.read_bytes(), b"unrelated application file")
+        self.assertEqual(ini.read_bytes(), before)
+        self.assertEqual(manifest.read_bytes(), original)
+
+    def test_update_legacy_manifest_keeps_cli_selection_and_preserves_ini(self):
+        folder = self.root / "legacy-manifest"
+        folder.mkdir()
+        (folder / "main.py").write_text("print('ORIGINAL')\n")
+        assert_ok(self.install(folder, name="custom", cli_only=True))
+        path = folder / ".pyappexec-install.json"
+        data = json.loads(path.read_text())
+        data.pop("cli_only")
+        data.pop("self_contained")
+        path.write_text(json.dumps(data))
+        ini = folder / "pyappexec.ini"
+        edited = ini.read_bytes() + b"\n; legacy app customization\n"
+        ini.write_bytes(edited)
+        assert_ok(self.update(folder))
+        self.assertEqual(ini.read_bytes(), edited)
+        refreshed = json.loads(path.read_text())
+        self.assertTrue(refreshed["cli_only"])
+        self.assertEqual(refreshed["launcher"], data["launcher"])
+
+
     def test_gui_script_with_exported_requirements(self):
         folder = self.root / "gui-project"
         folder.mkdir()
@@ -147,7 +273,7 @@ class InstallerTests(unittest.TestCase):
         unrelated = folder / "unrelated.dll"
         unrelated.write_bytes(b"unrelated application file")
 
-        assert_ok(self.install(folder, driver=driver))
+        assert_ok(self.update(folder, driver=driver))
         for relative in old_runtime:
             self.assertFalse((folder / relative).exists())
         self.assertEqual(unrelated.read_bytes(), b"unrelated application file")

@@ -1,3 +1,4 @@
+#include <QHBoxLayout>
 #include "PythonProject.hpp"
 #include "installer/InstallerWindow.hpp"
 
@@ -106,17 +107,18 @@ InstallerWindow::InstallerWindow(QWidget* parent) : QMainWindow(parent)
     copyCliOnlyCheck_ = new QCheckBox(tr("Copy only the CLI version (reduces the size)"), central);
     layout->addWidget(copyCliOnlyCheck_);
 
+    auto* actions = new QHBoxLayout();
     installButton_ = new QPushButton(tr("Install PyAppExec"), central);
-    installButton_->setFixedWidth(220);
-    layout->addWidget(installButton_, 0, Qt::AlignHCenter);
-    connect(installButton_, &QPushButton::clicked, this, &InstallerWindow::handleInstall);
-    installButton_->setEnabled(false);
-
+    repairButton_ = new QPushButton(tr("Update / Repair"), central);
     uninstallButton_ = new QPushButton(tr("Uninstall PyAppExec"), central);
-    uninstallButton_->setFixedWidth(220);
-    layout->addWidget(uninstallButton_, 0, Qt::AlignHCenter);
+    actions->addWidget(installButton_);
+    actions->addWidget(repairButton_);
+    actions->addWidget(uninstallButton_);
+    layout->addLayout(actions);
+    connect(installButton_, &QPushButton::clicked, this, &InstallerWindow::handleInstall);
+    connect(repairButton_, &QPushButton::clicked, this, &InstallerWindow::handleRepair);
     connect(uninstallButton_, &QPushButton::clicked, this, &InstallerWindow::handleUninstall);
-    uninstallButton_->setEnabled(false);
+    updateActionButtons();
 
 #if defined(Q_OS_MAC)
     createBundleButton_ = new QPushButton(tr("Create macOS .app bundle"), central);
@@ -332,7 +334,7 @@ void InstallerWindow::handleInstall()
         const auto response = QMessageBox::question(
             this,
             tr("Overwrite existing configuration?"),
-            tr("%1 already exists. Overwrite it with a new pyappexec.ini?").arg(iniPath),
+            tr("%1 already exists. Use Update / Repair to keep it. Overwrite it with a new configuration?").arg(iniPath),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No);
         if (response != QMessageBox::Yes) {
@@ -354,6 +356,27 @@ void InstallerWindow::handleInstall()
 
     QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(createdIni)));
     QMessageBox::information(this, tr("Success"), tr("PyAppExec was installed for %1").arg(QString::fromStdString(settings.appName)));
+    updateActionButtons();
+}
+
+void InstallerWindow::handleRepair()
+{
+    refreshInspection();
+    const auto settings = gatherSettings();
+    if (QMessageBox::question(this, tr("Update / Repair PyAppExec"),
+            tr("Close the application first. Refresh its launcher and runtime files while keeping "
+               "pyappexec.ini and application state? Use Install to apply configuration edits."),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+    std::string error;
+    if (!makePackager().update(settings, &error)) {
+        QMessageBox::critical(this, tr("Update / Repair failed"), QString::fromStdString(error));
+    } else {
+        logMessage(tr("Update / Repair complete. Kept the existing pyappexec.ini."));
+        QMessageBox::information(this, tr("Update / Repair complete"),
+                                 tr("The launcher and runtime files are ready. Your pyappexec.ini was preserved."));
+    }
     updateActionButtons();
 }
 
@@ -481,9 +504,11 @@ void InstallerWindow::updateActionButtons()
         installButton_->setEnabled(hasProject);
     }
 
+    repairButton_->setEnabled(false);
     bool hasInstallation = false;
     if (hasProject) {
         const QString iniPath = QDir(projectPathEdit_->text()).filePath(QStringLiteral("pyappexec.ini"));
+        repairButton_->setEnabled(QFileInfo(iniPath).isFile());
         hasInstallation = QFileInfo::exists(iniPath) ||
             QFileInfo::exists(QDir(projectPathEdit_->text()).filePath(QStringLiteral(".pyappexec-install.json")));
     }

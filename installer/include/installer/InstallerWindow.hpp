@@ -24,6 +24,7 @@ private slots:
     void browseForIcon();
     void handleInstall();
     void handleCreateBundle();
+    void handleRepair();
     void handleUninstall();
     void showAboutInstaller();
     void showAboutQtDialog();
@@ -51,6 +52,7 @@ private:
     QPushButton* createBundleButton_{nullptr};
     QTextEdit* logView_{nullptr};
     QPushButton* installButton_{nullptr};
+    QPushButton* repairButton_{nullptr};
     QPushButton* uninstallButton_{nullptr};
 };
 

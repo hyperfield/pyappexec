@@ -44,8 +44,10 @@ std::string relativePath(const fs::path& path, const fs::path& root)
     return std::string(string.begin(), string.end());
 }
 
+enum class Operation { Install, Repair, Uninstall };
+
 struct OperationResult {
-    bool install;
+    Operation action;
     bool succeeded{false};
     std::string appName;
     std::string launcher;
@@ -75,7 +77,7 @@ private:
     };
 
     enum FieldIndex { Project, AppName, Executable, Entry, Requirements, AppId, FieldCount };
-    enum ControlId { projectId = 100, browseId, uninstallId, aboutId };
+    enum ControlId { projectId = 100, browseId, repairId, uninstallId, aboutId };
     static constexpr UINT_PTR operationTimer = 1;
 
     void createControls() override
@@ -117,6 +119,8 @@ private:
         progress_ = addControl(PROGRESS_CLASSW, L"", PBS_MARQUEE);
         ShowWindow(progress_, SW_HIDE);
 
+        repair_ = addControl(L"BUTTON", L"Update / &Repair", BS_PUSHBUTTON | WS_TABSTOP, repairId);
+        EnableWindow(repair_, FALSE);
         uninstall_ = addControl(L"BUTTON", L"&Uninstall", BS_PUSHBUTTON | WS_TABSTOP, uninstallId);
         install_ = addControl(L"BUTTON", L"&Install PyAppExec", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
         EnableWindow(install_, FALSE);
@@ -144,7 +148,8 @@ private:
         place(cliOnly_, margin, 360, content, 26);
         place(activity_, margin, 402, content, 22);
         place(log_, margin, 428, content, height - 428 - 76);
-        place(progress_, margin, height - 41, 180, 10);
+        place(progress_, margin, height - 41, width - 2 * margin - 488, 10);
+        place(repair_, width - margin - 476, height - 52, 162, 32);
         place(uninstall_, width - margin - 302, height - 52, 126, 32);
         place(install_, width - margin - 164, height - 52, 164, 32);
     }
@@ -164,6 +169,7 @@ private:
         const bool installed = exists &&
             (fs::exists(project / "pyappexec.ini", error) || fs::exists(project / ".pyappexec-install.json", error));
         EnableWindow(install_, exists && !busy_);
+        EnableWindow(repair_, exists && !busy_ && fs::is_regular_file(project / "pyappexec.ini", error));
         EnableWindow(uninstall_, installed && !busy_);
     }
 
@@ -303,12 +309,23 @@ private:
         const auto ini = project / "pyappexec.ini";
         if (fs::exists(ini) &&
             !win32ui::confirm(handle(), L"PyAppExec Installer", L"Overwrite existing configuration?",
-                             ini.wstring() + L" already exists. Overwrite it with a new pyappexec.ini?")) {
+                             ini.wstring() + L" already exists. Use Update / Repair to keep it. Overwrite it with a new configuration?")) {
             logMessage("Installation cancelled: existing pyappexec.ini left untouched.");
             return;
         }
         auto contents = IniTemplate().generate(settings, inspection);
-        startOperation(std::move(settings), std::move(contents), true);
+        startOperation(std::move(settings), std::move(contents), Operation::Install);
+    }
+
+    void repair()
+    {
+        refreshInspection();
+        if (win32ui::confirm(handle(), L"PyAppExec Installer", L"Update / Repair PyAppExec?",
+                             L"Close the application first. This refreshes the launcher and runtime files. "
+                             L"Your existing pyappexec.ini and application state will be kept. "
+                             L"Use Install to apply configuration edits instead.")) {
+            startOperation(gatherSettings(), {}, Operation::Repair);
+        }
     }
 
     void uninstall()
@@ -324,7 +341,7 @@ private:
         }
         if (win32ui::confirm(handle(), L"PyAppExec Installer", L"Uninstall PyAppExec?",
                              L"This will remove the PyAppExec-managed launcher, runtime files, configuration and state for this app.")) {
-            startOperation(std::move(settings), {}, false);
+            startOperation(std::move(settings), {}, Operation::Uninstall);
         }
     }
 
@@ -342,19 +359,22 @@ private:
         updateButtons();
     }
 
-    void startOperation(SettingsModel settings, std::string iniContents, bool install)
+    void startOperation(SettingsModel settings, std::string iniContents, Operation action)
     {
-        logMessage(install ? "Installing PyAppExec..." : "Uninstalling PyAppExec...");
+        logMessage(action == Operation::Repair ? "Updating PyAppExec and checking runtime files..." :
+                   action == Operation::Install ? "Installing PyAppExec..." : "Uninstalling PyAppExec...");
         setBusy(true);
         try {
             operation_ = std::async(std::launch::async,
-                [this, settings = std::move(settings), ini = std::move(iniContents), install] {
+                [this, settings = std::move(settings), ini = std::move(iniContents), action] {
                     OperationResult result{};
-                    result.install = install;
+                    result.action = action;
                     result.appName = settings.appName;
                     result.launcher = settings.launcherArtifactName();
                     result.cliOnly = settings.copyCliOnly;
-                    if (install) {
+                    if (action == Operation::Repair) {
+                        result.succeeded = packager_.update(settings, &result.error);
+                    } else if (action == Operation::Install) {
                         result.succeeded = packager_.install(settings, ini, &result.iniPath, &result.error, false, true);
                     } else {
                         result.succeeded = packager_.uninstall(settings, &result.error);
@@ -385,11 +405,16 @@ private:
         if (!result.succeeded) {
             logMessage(result.error);
             win32ui::showMessage(handle(), L"PyAppExec Installer",
-                result.install ? L"Installation failed" : L"Uninstallation failed",
+                result.action == Operation::Repair ? L"Update / Repair failed" :
+                result.action == Operation::Install ? L"Installation failed" : L"Uninstallation failed",
                 result.error.empty() ? L"Unknown error." : wide(result.error), true);
             return;
         }
-        if (result.install) {
+        if (result.action == Operation::Repair) {
+            logMessage("Update / Repair complete. Kept the existing pyappexec.ini.");
+            win32ui::showMessage(handle(), L"PyAppExec Installer", L"Update / Repair complete",
+                                   L"The launcher and runtime files are ready. Your pyappexec.ini was preserved.");
+        } else if (result.action == Operation::Install) {
             logMessage("Generated " + result.iniPath);
             logMessage("Copied launcher as " + result.launcher);
             if (result.cliOnly) {
@@ -444,6 +469,11 @@ private:
                             install();
                         }
                         return 0;
+                    case repairId:
+                        if (IsWindowEnabled(repair_)) {
+                            repair();
+                        }
+                        return 0;
                     case uninstallId:
                         if (IsWindowEnabled(uninstall_)) {
                             uninstall();
@@ -477,6 +507,7 @@ private:
     HWND activity_{nullptr};
     HWND log_{nullptr};
     HWND progress_{nullptr};
+    HWND repair_{nullptr};
     HWND install_{nullptr};
     HWND uninstall_{nullptr};
 };
