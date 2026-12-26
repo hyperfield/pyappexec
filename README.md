@@ -1,4 +1,4 @@
-# PyAppExec ![Version](https://img.shields.io/badge/version-0.5.0-blue)
+# PyAppExec ![Version](https://img.shields.io/badge/version-0.6.0-blue)
 
 <div align="center">
   <img src="docs/logo-256.png" alt="PyAppExec logo" width="128" height="128">

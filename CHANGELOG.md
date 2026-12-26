@@ -1,19 +1,20 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] - 2026-12-26
 
-- Add Open Logs, Repair Environment and Clear Cache alongside Retry in the Windows and Qt launchers. Preserve the previous environment if dependency setup fails.
+### Launcher and installer
 
-- Let the bootstrap window close after application startup using `GUI_CLOSE_AFTER_LAUNCH`, with separate application output logging and recovery on immediate failure.
+- Use native Win32 controls for the Windows launcher and installer. Windows builds embed helper scripts in executable resources and use Windows APIs for checksums. Upgrades remove previously managed Qt and GLib files.
+- Choose **Update / Repair** to restore the launcher and runtime files while keeping the existing `pyappexec.ini`, application data and Python environment.
+- Set `GUI_CLOSE_AFTER_LAUNCH = true` to close the setup window once the application starts. Immediate startup failures keep recovery actions available. Application output goes to `.pyappexec_app.log` after handoff.
+- Use **Retry**, **Open Logs**, **Repair Environment** and **Clear Cache** after a failed launch. The CLI also supports `--repair-venv` and `--clear-cache`. If dependency installation fails during repair, PyAppExec restores the previous environment.
 
-- Add Update / Repair to restore launchers and runtime files while preserving the existing pyappexec.ini and application state.
+### Python setup and project support
 
-- Detect pyproject.toml dependencies and package scripts in the installer. Launch modules and named or direct Python callables from the managed environment.
-
-- Support exact Python versions and inclusive ranges such as `python_version = 3.10-3.12` during interpreter selection, installation and virtual environment reuse.
-- Run package entry points such as `demo_pkg/__main__.py` and `src/demo_pkg/__main__.py` with `python -m` so relative imports work in installer-generated projects.
-- Automatically download a checksum-verified, application-managed Python interpreter when no compatible interpreter exists on Windows or macOS. Linux can also use a managed interpreter when package-manager installation is unavailable. The GUI provides interpreter selection, managed installation and retry actions, and the CLI supports explicit interpreter selection.
-- Use native Win32 controls for the Windows launcher and installer. The Windows builds use native executable resources and system cryptography APIs for embedded scripts and checksums. Windows distributions contain the runtime dependencies used by the selected launcher, and upgrades remove previously managed Qt and GLib files.
+- Automatically download and verify an app-managed Python interpreter on Windows and macOS when a compatible interpreter is missing. Linux can fall back to a managed runtime on supported architectures. Choose an interpreter in the GUI or pass `--python` on the command line.
+- Set `python_version` to an exact patch, a minor series or a range such as `3.10-3.12`. Existing configurations can keep `python_min_ver`.
+- Detect dependencies and scripts in `pyproject.toml`, check `requires-python` and launch modules or Python callables with `exec_module` or `exec_entry_point`.
+- Run package entry points such as `demo_pkg/__main__.py` and `src/demo_pkg/__main__.py` with `python -m` so relative imports work.
 
 ## [0.5.0] - 2026-12-20
 

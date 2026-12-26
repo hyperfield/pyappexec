@@ -5,7 +5,7 @@
 
 namespace AppVersion {
 
-inline constexpr std::string_view kAppVersion = "0.5.0";
+inline constexpr std::string_view kAppVersion = "0.6.0";
 
 } // namespace AppVersion
 
