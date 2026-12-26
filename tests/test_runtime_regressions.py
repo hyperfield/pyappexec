@@ -503,6 +503,87 @@ class RuntimeTests(unittest.TestCase):
             env["XDG_RUNTIME_DIR"] = str(runtime)
         return launcher, env
 
+    def test_recovery_clear_cache_is_scoped_and_never_launches(self):
+        folder, ini = self.case("clear cache", new_venv=True,
+                                script="from pathlib import Path\nPath('unexpected').touch()\n")
+        state = folder / "state"
+        cache = state / "distrib"
+        cache.mkdir(parents=True)
+        (cache / ".pyappexec-owner").write_text("REVIEW0001\n")
+        tool = cache / "tool" / "bin"
+        tool.mkdir(parents=True)
+        keep = [tool / "installed", cache / "manual.zip", cache / "tool.pyappexec.lock",
+                state / ".pyappexec_app.log", state / "venv" / "custom",
+                state / "python-runtime" / "keep", folder / "distrib" / "tool.zip"]
+        for path in keep:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("keep")
+        file = cache / "tool.zip"
+        file.write_bytes(b"corrupt download")
+        receipt = cache / "tool.zip.pyappexec-sha256"
+        receipt.write_bytes(b"https://example.invalid/tool.zip\n" + b"0" * 64 + b"\n")
+        second = cache / "second.zip"
+        second.write_bytes(b"fixture")
+        second_receipt = cache / ("second.zip" + ".pyappexec-sha256")
+        second_receipt.write_bytes(b"invalid\r\n" + b"1" * 64 + b"\r\n")
+        unrelated = cache / "manual.zip.pyappexec-sha256"
+        unrelated.write_text("unrelated metadata\n")
+        original = ini.read_bytes()
+        for _ in range(2):
+            assert_ok(self.launch(folder, ini, "--clear-cache"))
+            self.assertFalse(file.exists())
+            self.assertFalse(receipt.exists())
+            self.assertFalse(second.exists())
+            self.assertFalse(second_receipt.exists())
+            self.assertFalse((folder / "unexpected").exists())
+            self.assertEqual(ini.read_bytes(), original)
+            self.assertEqual(unrelated.read_text(), "unrelated metadata\n")
+            for path in keep:
+                self.assertEqual(path.read_text(), "keep")
+
+        file.write_bytes(b"other app")
+        receipt.write_bytes(b"invalid\n" + b"0" * 64)
+        (cache / ".pyappexec-owner").write_text("OTHER99999\n")
+        failed = self.launch(folder, ini, "--clear-cache")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertEqual(file.read_bytes(), b"other app")
+        self.assertTrue(receipt.exists())
+
+    def test_recovery_repair_rebuilds_and_restores_after_failed_dependencies(self):
+        folder, ini = self.case("repair environment", new_venv=True, options={
+            "requirements_file": "requirements.txt", "exec_app_args": '"configured arg"',
+        }, script="import sys\nfrom pathlib import Path\n"
+                  "print('VENV_OK', sys.argv[1:])\nPath('started').touch()\n")
+        requirements = folder / "requirements.txt"
+        requirements.write_text("# local fixture\n")
+        assert_ok(self.launch(folder, ini))
+        venv = folder / "state" / "venv"
+        original = ini.read_bytes()
+        sentinel = venv / "old environment"
+        sentinel.write_text("original")
+        (folder / "started").unlink()
+        requirements.write_text("pyappexec-regression-unavailable-fixture==0.0.0\n")
+        failed = self.launch(folder, ini, "--repair-venv", "--no-python-install")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertEqual(sentinel.read_text(), "original")
+        self.assertFalse((folder / "started").exists())
+        requirements.write_text("# repaired\n")
+        repaired = self.launch(folder, ini, "--repair-venv", "--no-python-install", "--", "original arg")
+        assert_ok(repaired)
+        self.assertIn("VENV_OK ['configured arg', 'original arg']", repaired.stdout)
+        self.assertTrue((folder / "started").exists())
+        self.assertFalse(sentinel.exists())
+        self.assertTrue((venv / "pyvenv.cfg").exists())
+        self.assertEqual(ini.read_bytes(), original)
+
+    def test_recovery_rejects_unmanaged_virtual_environment(self):
+        folder, ini = self.case("unmanaged environment")
+        marker = self.shared_venv / "pyvenv.cfg"
+        initial = marker.read_bytes()
+        failed = self.launch(folder, ini, "--repair-venv", "--no-python-install")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertEqual(marker.read_bytes(), initial)
+
     def test_gui_handoff_keeps_the_application_running_after_the_launcher_exits(self):
         if self.gui is None or (os.name != "nt" and not sys.platform.startswith("linux")):
             self.skipTest("Requires the Windows or Linux GUI build")
@@ -629,6 +710,74 @@ class RuntimeTests(unittest.TestCase):
                     else:
                         os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=10)
+
+    @unittest.skipUnless(os.name == "nt", "Windows recovery buttons and confirmation dialogs")
+    def test_gui_cache_cleanup_stays_open_then_repair_launches(self):
+        if self.gui is None:
+            self.skipTest("Headless build")
+        import ctypes
+        from ctypes import wintypes
+
+        folder, ini = self.case("gui-repair", new_venv=True, options={
+            "GUI": "true", "GUI_CLOSE_AFTER_LAUNCH": "true", "GUI_CLI_HIDE_AFTER_SUCCESS": "true",
+            "python_auto_install": "false", "python_executable": str(self.root / "missing.exe"),
+        }, script="from pathlib import Path\nPath('ran').touch()\n")
+        state = folder / "state"
+        cache = state / "distrib"
+        cache.mkdir(parents=True)
+        (cache / ".pyappexec-owner").write_text("REVIEW0001")
+        archive = cache / "fixture.zip"
+        archive.write_bytes(b"old")
+        (cache / "fixture.zip.pyappexec-sha256").write_bytes(b"invalid\n" + b"1" * 64)
+        venv = state / "venv"
+        venv.mkdir()
+        (venv / ".pyappexec-owner").write_text("REVIEW0001")
+        old = venv / "broken"
+        old.touch()
+        process = subprocess.Popen([self.gui, "--config", ini], cwd=folder, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        user32 = ctypes.windll.user32
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.GetLastActivePopup.argtypes = [wintypes.HWND]
+        user32.GetLastActivePopup.restype = wintypes.HWND
+
+        def confirm_action(control):
+            user32.PostMessageW(window, 0x0111, control, 0)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                dialog = user32.GetLastActivePopup(window)
+                if dialog and dialog != window and user32.IsWindowVisible(dialog):
+                    # TaskDialog and its MessageBox fallback both use IDYES.
+                    user32.PostMessageW(dialog, 0x0400 + 102, 6, 0)
+                    user32.PostMessageW(dialog, 0x0111, 6, 0)
+                    return
+                time.sleep(0.1)
+            self.fail("Recovery confirmation was not shown")
+
+        try:
+            window = self.wait_for_native_recovery(process)
+            for control in (101, 105, 106, 107):
+                button = user32.GetDlgItem(window, control)
+                self.assertTrue(button and user32.IsWindowVisible(button) and user32.IsWindowEnabled(button))
+            confirm_action(107)  # Clear Cache
+            deadline = time.monotonic() + 30
+            while archive.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(archive.exists(), (folder / ".pyappexec_gui.log").read_text(errors="replace"))
+            self.wait_for_native_recovery(process)
+            self.assertTrue(old.exists())
+            self.assertFalse((folder / "ran").exists())
+            self.assertFalse((state / ".pyappexec_gui_pref").exists())
+            ini.write_text(ini.read_text().replace(str(self.root / "missing.exe"), sys.executable))
+            confirm_action(106)  # Repair Environment
+            self.assertEqual(process.wait(timeout=90), 0)
+            self.assertFalse(old.exists())
+            self.assertTrue((venv / "pyvenv.cfg").is_file())
+            self.assertTrue((folder / "ran").exists())
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
 
     @unittest.skipUnless(os.name == "nt", "Native Windows recovery controls")
     def test_gui_retries_after_python_selection_is_corrected(self):

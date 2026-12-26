@@ -414,6 +414,61 @@ StateLocks::StateLocks(const State& state)
     }
 }
 
+std::size_t clearDownloadCache(const State& state)
+{
+    const auto directory = state.configRoot / "distrib";
+    if (!fs::exists(directory) && !isLink(directory)) {
+        return 0;
+    }
+    if (!safeManagedDirectory(state, directory) || !ownsDirectory(directory, state.appId) ||
+        normalize(directory) == normalize(state.configDir / "distrib") ||
+        contains(directory, state.venv) || contains(state.venv, directory)) {
+        throw std::runtime_error("Cannot verify a private download cache: " + toUtf8(directory));
+    }
+
+    // Extracted tools and their locks live here too. Only archive/receipt pairs
+    // produced by cacheArtifact are disposable, even in an owned directory.
+    constexpr std::string_view suffix = ".pyappexec-sha256";
+    std::vector<fs::path> receipts;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        const auto name = toUtf8(item.path().filename());
+        if (name.ends_with(suffix) && !isLink(item.path()) && item.is_regular_file()) {
+            receipts.push_back(item.path());
+        }
+    }
+    std::size_t removed = 0;
+    for (const auto& receipt : receipts) {
+        const auto name = toUtf8(receipt.stem());
+        if (!safeFilename(name) || name.starts_with(".pyappexec")) {
+            continue;
+        }
+        std::ifstream input(receipt, std::ios::binary);
+        std::string source, digest, extra;
+        if (!std::getline(input, source) || !std::getline(input, digest) || std::getline(input, extra)) {
+            continue;
+        }
+        if (source.ends_with('\r')) {
+            source.pop_back();
+        }
+        if (digest.ends_with('\r')) {
+            digest.pop_back();
+        }
+        if (source.empty() || digest.size() != 64 ||
+            digest.find_first_not_of("0123456789abcdefABCDEF") != digest.npos) {
+            continue;
+        }
+        input.close();
+        const auto archive = directory / receipt.stem();
+        if (isLink(archive) || (fs::exists(archive) && !fs::is_regular_file(archive))) {
+            continue;
+        }
+        fs::remove(archive);
+        fs::remove(receipt);
+        ++removed;
+    }
+    return removed;
+}
+
 void resetVenv(const State& state)
 {
     if (!safeManagedDirectory(state, state.venv)) {

@@ -38,7 +38,8 @@ class AppBootstrapper
 {
 public:
     explicit AppBootstrapper(const SpecConfig& specConfig, const PythonSelection& selection = {});
-    int run(const std::vector<std::string>& forwardedArgs, bool captureOutput, bool detachAfterLaunch);
+    int run(const std::vector<std::string>& forwardedArgs, bool captureOutput, bool detachAfterLaunch,
+            bool repairEnvironment = false);
     bool setupVirtualEnv();
     bool installPythonDependencies();
     PythonSetupStatus checkPythonSetup();
@@ -83,6 +84,7 @@ private:
     std::vector<std::filesystem::path> requirement_bin_paths_;
     std::vector<Requirement> requirements;
     bool captureOutput_{true};
+    bool repairEnvironment_{false};
 
     void parseConfig();
     void parseRequirementsSection(const std::string& section);

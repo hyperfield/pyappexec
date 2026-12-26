@@ -252,6 +252,9 @@ private:
         log_ = addControl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP,
                           0, WS_EX_CLIENTEDGE, Font::Monospace);
         SendMessageW(log_, EM_SETLIMITTEXT, 2000000, 0);
+        openLogs_ = addControl(L"BUTTON", L"&Open Logs", BS_PUSHBUTTON | WS_TABSTOP, openLogsId);
+        repair_ = addControl(L"BUTTON", L"Repair &Environment", BS_PUSHBUTTON | WS_TABSTOP, repairId);
+        clearCache_ = addControl(L"BUTTON", L"Clear &Cache", BS_PUSHBUTTON | WS_TABSTOP, clearCacheId);
         retry_ = addControl(L"BUTTON", L"&Retry", BS_PUSHBUTTON | WS_TABSTOP, retryId);
         installPython_ = addControl(L"BUTTON", L"Install Python", BS_PUSHBUTTON | WS_TABSTOP, installPythonId);
         choosePython_ = addControl(L"BUTTON", L"Choose Python...", BS_PUSHBUTTON | WS_TABSTOP, choosePythonId);
@@ -271,25 +274,29 @@ private:
         place(status_, margin, 60, content, 24);
         place(progress_, margin, 94, content, 12);
         place(details_, margin, 126, content, 22);
-        place(log_, margin, 152, content, height - 152 - (recoveryVisible_ ? 124 : 76));
-        place(retry_, margin, height - 100, 88, 32);
-        place(installPython_, margin + 96, height - 100, 112, 32);
-        place(choosePython_, margin + 216, height - 100, 134, 32);
-        place(downloadPython_, margin + 358, height - 100, 148, 32);
-        place(hide_, margin, height - 52, content - 130, 32);
+        place(log_, margin, 152, content, height - 152 - (recoveryVisible_ ? 166 : 76));
+        place(retry_, margin, height - 142, 88, 32);
+        place(repair_, margin + 96, height - 142, 180, 32);
+        place(clearCache_, margin + 284, height - 142, 126, 32);
+        place(openLogs_, width - margin - 236, height - 52, 114, 32);
+        place(installPython_, margin, height - 100, 112, 32);
+        place(choosePython_, margin + 120, height - 100, 134, 32);
+        place(downloadPython_, margin + 262, height - 100, 148, 32);
+        place(hide_, margin, height - 52, content - 246, 32);
         place(close_, width - margin - 110, height - 52, 110, 32);
     }
 
     void onShown() override
     {
-        const auto logPath = configPath_.parent_path() / ".pyappexec_gui.log";
-        logFile_.open(logPath, std::ios::binary | std::ios::trunc);
+        logPath_ = configPath_.parent_path() / ".pyappexec_gui.log";
+        logFile_.open(logPath_, std::ios::binary | std::ios::trunc);
         if (!logFile_) {
             std::error_code error;
             const auto stateDirectory = preferencePath_.parent_path();
             std::filesystem::create_directories(stateDirectory, error);
             logFile_.clear();
-            logFile_.open(stateDirectory / ".pyappexec_gui.log", std::ios::binary | std::ios::trunc);
+            logPath_ = stateDirectory / ".pyappexec_gui.log";
+            logFile_.open(logPath_, std::ios::binary | std::ios::trunc);
             if (!logFile_) {
                 win32ui::appendLog(log_, L"Unable to open the GUI log file.\n");
             }
@@ -301,15 +308,16 @@ private:
     void showRecovery(bool visible)
     {
         recoveryVisible_ = visible;
-        for (HWND button : {retry_, installPython_, choosePython_, downloadPython_}) {
+        for (HWND button : {retry_, repair_, clearCache_, installPython_, choosePython_, downloadPython_}) {
             ShowWindow(button, visible ? SW_SHOW : SW_HIDE);
             EnableWindow(button, visible);
         }
         layoutClient();
     }
 
-    void startWorker()
+    void startWorker(RecoveryAction action = RecoveryAction::None)
     {
+        options_.recovery = action;
         completedSuccessfully_ = false;
         setResult(1);
         stdoutPending_.clear();
@@ -380,13 +388,21 @@ private:
     {
         KillTimer(handle(), workerTimer);
         running_ = false;
-        completedSuccessfully_ = code == 0;
+        const bool cacheCleared = options_.recovery == RecoveryAction::ClearCache && code == 0;
+        completedSuccessfully_ = code == 0 && !cacheCleared;
         setResult(code <= static_cast<DWORD>(std::numeric_limits<int>::max()) ? static_cast<int>(code) : 1);
         SendMessageW(progress_, PBM_SETMARQUEE, FALSE, 0);
         SetWindowLongPtrW(progress_, GWL_STYLE, GetWindowLongPtrW(progress_, GWL_STYLE) & ~PBS_MARQUEE);
         SendMessageW(progress_, PBM_SETRANGE32, 0, 100);
         SendMessageW(progress_, PBM_SETPOS, completedSuccessfully_ ? 100 : 0, 0);
         EnableWindow(close_, TRUE);
+        if (cacheCleared) {
+            setResult(1); // The failed application has not been retried.
+            SetWindowTextW(status_, L"Download cache cleared. Choose Retry to run setup again.");
+            showRecovery(true);
+            SetFocus(retry_);
+            return;
+        }
         if (completedSuccessfully_) {
             SetWindowTextW(status_, L"Completed successfully");
             EnableWindow(hide_, TRUE);
@@ -420,6 +436,53 @@ private:
             options_.python.mode = PythonInstallMode::ExistingOnly;
             appendOutput("\nRetrying with Python: " + *options_.python.executable + "\n", false, true);
             startWorker();
+        }
+    }
+
+    void openLogs()
+    {
+        auto path = logPath_;
+        const auto appLog = preferencePath_.parent_path() / ".pyappexec_app.log";
+        std::error_code error;
+        if (options_.closeAfterLaunch && std::filesystem::is_regular_file(appLog, error)) {
+            HMENU menu = CreatePopupMenu();
+            if (!menu) {
+                processError("Creating the logs menu");
+            }
+            AppendMenuW(menu, MF_STRING, 1, L"Setup log");
+            AppendMenuW(menu, MF_STRING, 2, L"Application log");
+            RECT rect{};
+            GetWindowRect(openLogs_, &rect);
+            const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+                                               rect.left, rect.top, 0, handle(), nullptr);
+            DestroyMenu(menu);
+            if (!choice) {
+                return;
+            }
+            if (choice == 2) {
+                path = appLog;
+            }
+        }
+        if (!std::filesystem::is_regular_file(path, error) ||
+            reinterpret_cast<INT_PTR>(ShellExecuteW(handle(), L"open", path.c_str(), nullptr,
+                                                     path.parent_path().c_str(), SW_SHOWNORMAL)) <= 32) {
+            win32ui::showMessage(handle(), appName_, L"Unable to open log", path.wstring(), true);
+        }
+    }
+
+    void recover(RecoveryAction action)
+    {
+        const bool repair = action == RecoveryAction::RepairEnvironment;
+        if (win32ui::confirm(handle(), appName_,
+                repair ? L"Repair the Python environment?" : L"Clear cached downloads?",
+                repair ? L"Close the application first. This rebuilds its managed virtual environment, "
+                         L"reinstalls configured dependencies and retries the launch. Packages you installed "
+                         L"manually may need to be installed again."
+                       : L"Remove this app's cached downloads and checksums? The next setup may need "
+                         L"network access. Installed tools, Python and your virtual environment are kept.")) {
+            appendOutput(repair ? "\nRepairing the Python environment and retrying...\n" :
+                                  "\nClearing the download cache...\n", false, true);
+            startWorker(action);
         }
     }
 
@@ -477,6 +540,16 @@ private:
                     win32ui::showAbout(handle(), L"About PyAppExec",
                         L"PyAppExec prepares Python interpreters, virtual environments and external tools for your application.");
                     return 0;
+                case openLogsId:
+                    openLogs();
+                    return 0;
+                case repairId:
+                case clearCacheId:
+                    if (!running_ && recoveryVisible_) {
+                        recover(LOWORD(wParam) == repairId ? RecoveryAction::RepairEnvironment :
+                                                            RecoveryAction::ClearCache);
+                    }
+                    return 0;
                 case retryId:
                     if (!running_ && recoveryVisible_) {
                         appendOutput("\nRetrying setup...\n", false, true);
@@ -512,6 +585,9 @@ private:
 
     static constexpr UINT_PTR workerTimer = 1;
     static constexpr int aboutId = 100;
+    static constexpr int openLogsId = 105;
+    static constexpr int repairId = 106;
+    static constexpr int clearCacheId = 107;
     static constexpr int retryId = 101;
     static constexpr int installPythonId = 102;
     static constexpr int choosePythonId = 103;
@@ -523,6 +599,7 @@ private:
     bool autoSuppress_;
     CliOptions options_;
     WorkerProcess worker_;
+    std::filesystem::path logPath_;
     std::ofstream logFile_;
     std::string stdoutPending_;
     std::string stderrPending_;
@@ -535,6 +612,9 @@ private:
     HWND progress_{nullptr};
     HWND details_{nullptr};
     HWND log_{nullptr};
+    HWND openLogs_{nullptr};
+    HWND repair_{nullptr};
+    HWND clearCache_{nullptr};
     HWND retry_{nullptr};
     HWND installPython_{nullptr};
     HWND choosePython_{nullptr};

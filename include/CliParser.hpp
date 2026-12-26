@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+enum class RecoveryAction { None, RepairEnvironment, ClearCache };
+
 struct CliOptions
 {
     bool forceCli{false};
@@ -14,6 +16,7 @@ struct CliOptions
     bool resetVirtualEnv{false};
     bool showVersion{false};
     bool showHelp{false};
+    RecoveryAction recovery{RecoveryAction::None};
     bool guiWorker{false};
     bool closeAfterLaunch{false};
     PythonSelection python;

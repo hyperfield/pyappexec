@@ -40,7 +40,9 @@ private slots:
     void showAboutQt();
 
 private:
-    void startProcess();
+    void startProcess(RecoveryAction action = RecoveryAction::None);
+    void openLogs();
+    void recover(RecoveryAction action);
     void chooseInterpreter();
     void openPythonDownloads();
     void appendOutput(const QString& text, bool isError);

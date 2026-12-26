@@ -65,6 +65,7 @@ private:
 
 // Call with StateLocks held.
 void resetVenv(const State& state);
+std::size_t clearDownloadCache(const State& state);
 void removeManagedState(const State& state);
 
 } // namespace AppPaths

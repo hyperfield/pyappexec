@@ -493,7 +493,7 @@ bool AppBootstrapper::venvHasPip() const
 
 PythonSetupStatus AppBootstrapper::checkPythonSetup()
 {
-    if (venvMeetsVersion() || python.select(pythonVersion_)) {
+    if ((!repairEnvironment_ && venvMeetsVersion()) || python.select(pythonVersion_)) {
         return {PythonSetupStatus::Status::SUCCESS, {}};
     }
     const std::string installed = python.getPythonVersion();
@@ -623,7 +623,7 @@ bool AppBootstrapper::setupVirtualEnv()
     if (!AppPaths::safeManagedDirectory(state_, venv)) {
         throw std::runtime_error("Unsafe virtual environment path: " + AppPaths::toUtf8(venv));
     }
-    if (venvMeetsVersion()) {
+    if (!repairEnvironment_ && venvMeetsVersion()) {
         if (requirements_file.empty() || venvHasPip()) {
             spdlog::info("Virtual environment already available at {}", AppPaths::toUtf8(venv));
             return true;
@@ -650,6 +650,10 @@ bool AppBootstrapper::setupVirtualEnv()
             throw std::runtime_error("Virtual environment location is not a directory.");
         }
         const std::string owner = AppPaths::directoryOwner(venv);
+        if (repairEnvironment_ && owner != state_.appId && !fs::is_empty(venv)) {
+            throw std::runtime_error("Repair requires a virtual environment managed by this app: " +
+                                     AppPaths::toUtf8(venv));
+        }
         if ((!owner.empty() && owner != state_.appId) ||
             (owner.empty() && !AppPaths::hasVenvMarker(state_) && !fs::is_empty(venv))) {
             throw std::runtime_error("Cannot replace an unrelated directory: " + AppPaths::toUtf8(venv));
@@ -666,6 +670,10 @@ bool AppBootstrapper::setupVirtualEnv()
                               state_.appDir, "create virtual environment") != 0 ||
             !venvMeetsVersion() || (!requirements_file.empty() && !venvHasPip())) {
             throw std::runtime_error("Virtual environment creation or validation failed.");
+        }
+        // Keep the previous environment until the replacement also has its dependencies.
+        if (repairEnvironment_ && !installPythonDependencies()) {
+            throw std::runtime_error("Could not install dependencies in the repaired environment.");
         }
     } catch (...) {
         if (AppPaths::ownsDirectory(venv, state_.appId)) {
@@ -1177,13 +1185,14 @@ int AppBootstrapper::launchPythonApp(const std::vector<std::string>& forwardedAr
 }
 
 int AppBootstrapper::run(const std::vector<std::string>& forwardedArgs, bool captureOutput,
-                         bool detachAfterLaunch)
+                         bool detachAfterLaunch, bool repairEnvironment)
 {
+    repairEnvironment_ = repairEnvironment;
     captureOutput_ = captureOutput;
     {
         AppPaths::StateLocks locks(state_);
         if (!ensurePythonReady() || !downloadRequirements() || !installRequirements() ||
-            !setupVirtualEnv() || !installPythonDependencies()) {
+            !setupVirtualEnv() || (!repairEnvironment_ && !installPythonDependencies())) {
             return 1;
         }
     }

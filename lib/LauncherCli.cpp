@@ -34,6 +34,12 @@ int LauncherCli::run(const CliOptions& options, const SpecConfig& config, const 
     if (options.resetGuiPreference) {
         ConfigLoader::writeGuiPreference(preference, false);
     }
+    if (options.recovery == RecoveryAction::ClearCache) {
+        AppPaths::StateLocks locks(state);
+        const auto count = AppPaths::clearDownloadCache(state);
+        spdlog::info("Download cache cleared ({} cached downloads).", count);
+        return 0;
+    }
     if (options.resetVirtualEnv) {
         AppPaths::StateLocks locks(state);
         AppPaths::resetVenv(state);
@@ -56,7 +62,8 @@ int LauncherCli::run(const CliOptions& options, const SpecConfig& config, const 
 
     try {
         AppBootstrapper bootstrapper(config, options.python);
-        const int result = bootstrapper.run(options.forwardedArgs, options.guiWorker || options.closeAfterLaunch, detach);
+        const int result = bootstrapper.run(options.forwardedArgs, options.guiWorker || options.closeAfterLaunch, detach,
+                                            options.recovery == RecoveryAction::RepairEnvironment);
         if (result != 0) {
             ConfigLoader::writeGuiPreference(preference, false);
         } else if (!options.guiWorker && autoSuppress && !options.resetGuiPreference) {

@@ -51,6 +51,12 @@ CliOptions CliParser::parse() const
         } else if (arg == "--reset-venv") {
             options.resetVirtualEnv = true;
             options.forceCli = true;
+        } else if (arg == "--repair-venv" || arg == "--clear-cache") {
+            if (options.recovery != RecoveryAction::None) {
+                throw std::runtime_error("Choose one recovery action at a time.");
+            }
+            options.recovery = arg == "--repair-venv" ? RecoveryAction::RepairEnvironment : RecoveryAction::ClearCache;
+            options.forceCli = true;
         } else if (arg == "--gui-worker" || arg == "--gui-worker-handoff") {
             options.closeAfterLaunch = arg == "--gui-worker-handoff";
             options.guiWorker = true;
@@ -85,6 +91,9 @@ CliOptions CliParser::parse() const
             options.forwardedArgs.emplace_back(arg);
         }
     }
+    if (options.resetVirtualEnv && options.recovery != RecoveryAction::None) {
+        throw std::runtime_error("Use --reset-venv separately from other recovery actions.");
+    }
     if (options.python.executable && options.python.mode == PythonInstallMode::Managed) {
         throw std::runtime_error("Choose either --python or --managed-python.");
     }
@@ -95,6 +104,11 @@ std::vector<std::string> guiWorkerArguments(const CliOptions& options, const std
 {
     std::vector<std::string> args{options.closeAfterLaunch ? "--gui-worker-handoff" : "--gui-worker",
                                   "--no-gui", "--config", AppPaths::toUtf8(configPath)};
+    if (options.recovery == RecoveryAction::RepairEnvironment) {
+        args.push_back("--repair-venv");
+    } else if (options.recovery == RecoveryAction::ClearCache) {
+        args.push_back("--clear-cache");
+    }
     if (options.python.executable) {
         args.push_back("--python");
         args.push_back(*options.python.executable);
@@ -121,6 +135,8 @@ void CliParser::printHelp() const
               << "  --managed-python    Use or download a managed Python interpreter\n"
               << "  --no-python-install Use existing Python installations only\n"
               << "  --reset-gui         Clear the saved hide-GUI preference\n"
+              << "  --repair-venv       Rebuild the managed environment, install dependencies and run the app\n"
+              << "  --clear-cache       Clear managed download archives and exit\n"
               << "  --reset-venv        Remove the configured managed virtual environment and exit\n"
               << "  --version, -v       Show version and exit\n"
               << "  --help, -h          Show this message and exit\n\n"

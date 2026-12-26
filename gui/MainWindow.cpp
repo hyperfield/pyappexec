@@ -22,12 +22,14 @@
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QMenuBar>
 // cppcheck-suppress missingIncludeSystem
 #include <QMessageBox>
 #include <QPlainTextEdit>
 // cppcheck-suppress missingIncludeSystem
 #include <QProcess>
+#include <QCursor>
 #include <QTimer>
 #include <QProgressBar>
 #include <QPushButton>
@@ -109,17 +111,29 @@ MainWindow::MainWindow(const CliOptions& options,
     layout->addWidget(progressBar_);
 
     recovery_ = new QWidget(central);
-    auto* recoveryButtons = new QHBoxLayout(recovery_);
+    auto* recoveryLayout = new QVBoxLayout(recovery_);
+    recoveryLayout->setContentsMargins(0, 0, 0, 0);
+    auto* recoveryButtons = new QHBoxLayout();
+    auto* pythonButtons = new QHBoxLayout();
+    recoveryLayout->addLayout(recoveryButtons);
+    recoveryLayout->addLayout(pythonButtons);
     recoveryButtons->setContentsMargins(0, 0, 0, 0);
     auto* retry = new QPushButton(tr("Retry"), recovery_);
     auto* installPython = new QPushButton(tr("Install Python"), recovery_);
     auto* choosePython = new QPushButton(tr("Choose Python..."), recovery_);
     auto* downloads = new QPushButton(tr("Python downloads"), recovery_);
+    auto* repair = new QPushButton(tr("Repair Environment"), recovery_);
+    auto* clearCache = new QPushButton(tr("Clear Cache"), recovery_);
     recoveryButtons->addWidget(retry);
-    recoveryButtons->addWidget(installPython);
-    recoveryButtons->addWidget(choosePython);
-    recoveryButtons->addWidget(downloads);
+    recoveryButtons->addWidget(repair);
+    recoveryButtons->addWidget(clearCache);
     recoveryButtons->addStretch();
+    connect(repair, &QPushButton::clicked, this, [this] { recover(RecoveryAction::RepairEnvironment); });
+    connect(clearCache, &QPushButton::clicked, this, [this] { recover(RecoveryAction::ClearCache); });
+    pythonButtons->addWidget(installPython);
+    pythonButtons->addWidget(choosePython);
+    pythonButtons->addWidget(downloads);
+    pythonButtons->addStretch();
     layout->addWidget(recovery_);
     recovery_->hide();
 
@@ -145,6 +159,9 @@ MainWindow::MainWindow(const CliOptions& options,
 
     closeButton_ = new QPushButton(tr("Close"), central);
     closeButton_->setEnabled(false);
+    auto* openLogs = new QPushButton(tr("Open Logs"), central);
+    connect(openLogs, &QPushButton::clicked, this, &MainWindow::openLogs);
+    buttons->addWidget(openLogs);
     buttons->addWidget(closeButton_);
     layout->addLayout(buttons);
 
@@ -165,7 +182,7 @@ MainWindow::MainWindow(const CliOptions& options,
 }
 
 
-void MainWindow::startProcess()
+void MainWindow::startProcess(RecoveryAction action)
 {
     if (process_ && process_->state() != QProcess::NotRunning) {
         return;
@@ -183,6 +200,7 @@ void MainWindow::startProcess()
         connect(process_, &QProcess::errorOccurred, this, &MainWindow::handleProcessError);
     }
 
+    options_.recovery = action;
     completedSuccessfully_ = false;
     result_ = 1;
     recovery_->hide();
@@ -212,6 +230,42 @@ void MainWindow::chooseInterpreter()
         options_.python.mode = PythonInstallMode::ExistingOnly;
         appendOutput(tr("\nRetrying with Python: %1\n").arg(selected), false);
         startProcess();
+    }
+}
+
+void MainWindow::openLogs()
+{
+    QString path = logFile_.fileName();
+    const auto appLog = QFileInfo(stateFilePath_).dir().filePath(QStringLiteral(".pyappexec_app.log"));
+    if (options_.closeAfterLaunch && QFileInfo(appLog).isFile()) {
+        QMenu menu(this);
+        auto* setup = menu.addAction(tr("Setup log"));
+        auto* application = menu.addAction(tr("Application log"));
+        const auto* choice = menu.exec(QCursor::pos());
+        if (choice == application) {
+            path = appLog;
+        } else if (choice != setup) {
+            return;
+        }
+    }
+    if (!QFileInfo(path).isFile() || !QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        QMessageBox::warning(this, appDisplayName_, tr("Unable to open log: %1").arg(path));
+    }
+}
+
+void MainWindow::recover(RecoveryAction action)
+{
+    const bool repair = action == RecoveryAction::RepairEnvironment;
+    const auto message = repair
+        ? tr("Close the application first. This rebuilds its managed virtual environment, reinstalls configured "
+             "dependencies and retries the launch. Packages you installed manually may need to be installed again.")
+        : tr("Remove this app's cached downloads and checksums? The next setup may need network access. "
+             "Installed tools, Python and your virtual environment are kept.");
+    if (QMessageBox::question(this, repair ? tr("Repair Environment") : tr("Clear Cache"), message,
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
+        appendOutput(repair ? tr("\nRepairing the Python environment and retrying...\n") :
+                              tr("\nClearing the download cache...\n"), false);
+        startProcess(action);
     }
 }
 
@@ -246,6 +300,13 @@ void MainWindow::handleProcessFinished(int exitCode, QProcess::ExitStatus status
     progressBar_->setValue(completedSuccessfully_ ? 1 : 0);
     closeButton_->setEnabled(true);
 
+    if (completedSuccessfully_ && options_.recovery == RecoveryAction::ClearCache) {
+        completedSuccessfully_ = false;
+        result_ = 1; // The failed application has not been retried.
+        statusLabel_->setText(tr("Download cache cleared. Choose Retry to run setup again."));
+        recovery_->show();
+        return;
+    }
     if (completedSuccessfully_) {
         statusLabel_->setText(tr("Status: completed successfully"));
         suppressCheckBox_->setEnabled(true);
